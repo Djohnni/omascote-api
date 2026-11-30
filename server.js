@@ -15,6 +15,7 @@ const imageCatalog = require("./src/orders/catalog/catalog");
 const orderService = require("./src/orders/order.service");
 const productAuditService = require("./src/orders/product-audit.service");
 const { createAdminOrdersRouter } = require("./src/admin/orders.routes");
+const { campaignReport } = require("./src/admin/campaign-analytics");
 const resultScenarioRegistry = require("./src/orders/result-scenario-registry");
 const uploadContentHash = require("./src/orders/upload-content-hash");
 const billingService = require("./src/billing/billing.service");
@@ -12152,6 +12153,30 @@ app.get("/bot/cartas-app/:id/debug-leituras", auth, (req, res) => {
     });
   } catch {
     return res.status(500).json({ ok: false, error: "erro_debug_leituras_carta_app" });
+  }
+});
+
+app.get("/admin/campaign-analytics", auth, async (req,res) => {
+  const account = isBotAdmin(req) ? readClientes()[req.user?.whatsapp] : null;
+  if (!account || account.ativo === false) {
+    return res.status(403).json({ok:false,error:"Acesso exclusivo do administrador."});
+  }
+  res.setHeader("Cache-Control","no-store");
+  try {
+    const report = await campaignReport(async day => {
+      try {
+        const contents = await fs.promises.readFile(path.join(ANALYTICS_DIR, day + ".json"),"utf8");
+        const events = JSON.parse(contents);
+        return Array.isArray(events) ? events : [];
+      } catch (error) {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      }
+    },req.query);
+    return res.json({ok:true,...report});
+  } catch (error) {
+    if (error instanceof RangeError) return res.status(400).json({ok:false,error:error.message});
+    return res.status(500).json({ok:false,error:"Não foi possível carregar o relatório."});
   }
 });
 
