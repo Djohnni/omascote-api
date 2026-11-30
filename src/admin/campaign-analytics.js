@@ -34,7 +34,7 @@ const transitions = [
 function normalize(row) {
   const payload = row?.payload || {};
   const name = typeof row?.evento === "string" && row.evento.startsWith("campanha_") ? row.evento.slice(9) : "";
-  if (!steps.has(name) || !id(row.sessao) || !id(payload.evento_id)) return null;
+  if (!steps.has(name) || name === "pix_confirmado" || !id(row.sessao) || !id(payload.evento_id)) return null;
   const received = Date.parse(row.data);
   if (!Number.isFinite(received)) return null;
   const observed = payload.ocorrido_em_ms;
@@ -42,6 +42,8 @@ function normalize(row) {
   return {
     name, at, visit:row.sessao, event:payload.evento_id, stage:payload.marca_etapa === 1,
     product:key(payload.produto), formStep:key(payload.etapa_formulario),
+    orderRef:name === "pedido_aceito" && payload.tipo_pedido === "pix_pendente" &&
+      typeof payload.pedido_ref === "string" && /^[a-zA-Z0-9_-]{1,120}$/.test(payload.pedido_ref) ? payload.pedido_ref : "",
     source:tag(payload.utm_source), medium:tag(payload.utm_medium),
     campaign:tag(payload.utm_campaign), creative:tag(payload.utm_content),
     browser:payload.ambiente_navegacao === "interno" ? "interno" : "externo"
@@ -55,7 +57,7 @@ function cleanFilter(value, clean = tag) {
   return cleanValue;
 }
 
-async function campaignReport(readDay, query, now = Date.now()) {
+async function campaignReport(readDay, query, now = Date.now(), readPix = async () => null) {
   const start = period(query.inicio), end = period(query.fim);
   if (!Number.isFinite(start) || !Number.isFinite(end) || end < start || end - start >= 31 * DAY) {
     throw new RangeError("Selecione um período de até 31 dias.");
@@ -82,6 +84,7 @@ async function campaignReport(readDay, query, now = Date.now()) {
   const summary = {visitas:0,so_abriu:0,apenas_rolou:0,com_acao:0,em_andamento:0,pedidos:0,bonus:0,pix:0};
   const options = {origens:new Set(),midias:new Set(),campanhas:new Set(),criativos:new Set()};
   const sources = new Map(), last = new Map();
+  const confirmedOrders = new Map();
   const counts = transitions.map(([de,para]) => ({de,para,iniciaram:0,avancaram:0,encerraram:0}));
   for (const events of grouped.values()) {
     events.sort((a,b) => a.at - b.at);
@@ -96,6 +99,15 @@ async function campaignReport(readDay, query, now = Date.now()) {
     if (product && !events.some(event => event.name === "produto" && event.product === product)) continue;
     const recent = events.at(-1);
     const closed = now - recent.at >= INACTIVITY;
+    // Pix can settle after the browser closes. The saved order is authoritative.
+    const pending = events.filter(event => event.orderRef);
+    for (const order of pending) {
+      if (!confirmedOrders.has(order.orderRef)) confirmedOrders.set(order.orderRef, await readPix(order.orderRef));
+      const confirmedAt = confirmedOrders.get(order.orderRef);
+      if (!Number.isFinite(confirmedAt) || confirmedAt < order.at - 60000 || confirmedAt > now) continue;
+      events.push({name:"pix_confirmado",at:Math.max(confirmedAt,order.at),product:order.product,stage:true});
+    }
+    if (pending.length) events.sort((a,b) => a.at - b.at);
     const names = new Set(events.map(event => event.name));
     const interacted = events.some(event => actions.has(event.name));
     const onlyOpened = closed && !interacted && !names.has("rolagem");
@@ -118,7 +130,7 @@ async function campaignReport(readDay, query, now = Date.now()) {
 
     if (closed) {
       const stage = events.findLast(event => event.stage) || entry;
-      const detail = stage.name === "formulario" ? stage.formStep : stage.product;
+      const detail = [stage.product, stage.name === "formulario" ? stage.formStep : ""].filter(Boolean).join(":");
       const label = detail ? stage.name + ":" + detail : stage.name;
       last.set(label,(last.get(label) || 0) + 1);
     }

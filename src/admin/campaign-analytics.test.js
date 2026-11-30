@@ -44,3 +44,26 @@ test("counts Brasília arrivals, deduplicates retries and joins the browser hand
   assert.equal((await campaignReport(read,{...filters,ambiente:"externo"},now)).resumo.visitas,0);
   await assert.rejects(campaignReport(read,{inicio:"2026-11-31",fim:"2026-12-01"},now),RangeError);
 });
+
+test("uses the confirmed order even when the visitor closed the browser before paying", async () => {
+  const now = Date.parse("2026-11-30T19:00:00Z");
+  const rows = [
+    ["chegada","1","2026-11-30T15:00:00Z",{}],
+    ["pedido_aceito","2","2026-11-30T15:03:00Z",{pedido_ref:"pedido_123",tipo_pedido:"pix_pendente"}],
+    ["pix_aberto","3","2026-11-30T15:04:00Z",{}]
+  ].map(([event,unique,time,fields]) => ({
+    evento:"campanha_" + event, sessao:"a".repeat(32), data:time,
+    payload:{...fields,evento_id:unique.repeat(32),marca_etapa:1}
+  }));
+  const read = day => day === "2026-11-30" ? rows : [];
+  const filters = {inicio:"2026-11-30",fim:"2026-11-30"};
+  const before = await campaignReport(read,filters,now);
+  assert.equal(before.resumo.pix,0);
+  const after = await campaignReport(read,filters,now,async orderId => {
+    assert.equal(orderId,"pedido_123");
+    return Date.parse("2026-11-30T15:45:00Z");
+  });
+  assert.equal(after.resumo.pix,1);
+  assert.deepEqual(after.passagens.find(row => row.de === "pix_aberto"),
+    {de:"pix_aberto",para:"pix_confirmado",iniciaram:1,avancaram:1,encerraram:0});
+});

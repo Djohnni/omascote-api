@@ -14,7 +14,7 @@ const playerCrest = require("./src/orders/player-crest/queue");
 const imageCatalog = require("./src/orders/catalog/catalog");
 const orderService = require("./src/orders/order.service");
 const productAuditService = require("./src/orders/product-audit.service");
-const { createAdminOrdersRouter } = require("./src/admin/orders.routes");
+const { createAdminOrdersRouter, payment: adminOrderPayment } = require("./src/admin/orders.routes");
 const { campaignReport } = require("./src/admin/campaign-analytics");
 const resultScenarioRegistry = require("./src/orders/result-scenario-registry");
 const uploadContentHash = require("./src/orders/upload-content-hash");
@@ -12172,7 +12172,17 @@ app.get("/admin/campaign-analytics", auth, async (req,res) => {
         if (error.code === "ENOENT") return [];
         throw error;
       }
-    },req.query);
+    },req.query,Date.now(),async orderId => {
+      const base = getPedidoBaseGlobal(orderId);
+      if (!base) return null;
+      try {
+        const saved = JSON.parse(await fs.promises.readFile(path.join(base,"pedido.json"),"utf8"));
+        if (adminOrderPayment(saved).rotulo !== "Pago · Pix") return null;
+        return Date.parse(saved.pagamento_confirmado_em || "");
+      } catch {
+        return null;
+      }
+    });
     return res.json({ok:true,...report});
   } catch (error) {
     if (error instanceof RangeError) return res.status(400).json({ok:false,error:error.message});
