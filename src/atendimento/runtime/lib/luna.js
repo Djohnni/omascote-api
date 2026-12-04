@@ -2,17 +2,26 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.askLuna = askLuna;
+exports.askSolForTestChat = askSolForTestChat;
 exports.verifySportsBrief = verifySportsBrief;
 exports.auditArtwork = auditArtwork;
 const sports_1 = require("./sports");
-async function askLuna(instructions, input, schema, maxTokens = 1400, effort = 'none') {
-    const key = process.env.OPENAI_API_KEY?.trim();
+const LUNA = { id: 'gpt-5.6-luna', keyVariable: 'OPENAI_API_KEY', inputRate: 0.2, cachedRate: 0.02, outputRate: 1.2 };
+const SOL = { id: 'gpt-6.2-sol', keyVariable: 'PLAYER_CREST_OPENAI_API_KEY', inputRate: 2, cachedRate: 0.1, outputRate: 10 };
+function askLuna(instructions, input, schema, maxTokens = 1400, effort = 'none') {
+    return askOpenAI(LUNA, instructions, input, schema, maxTokens, effort);
+}
+function askSolForTestChat(instructions, input, schema, maxTokens) {
+    return askOpenAI(SOL, instructions, input, schema, maxTokens, 'low');
+}
+async function askOpenAI(model, instructions, input, schema, maxTokens, effort) {
+    const key = process.env[model.keyVariable]?.trim();
     if (!key)
         throw new Error('A IA do teste não está configurada.');
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 45000);
     try {
-        const response = await fetch('https://api.openai.com/v1/responses', { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'gpt-5.6-luna', store: false, reasoning: { effort }, max_output_tokens: maxTokens, instructions, input, text: { verbosity: 'low', format: { type: 'json_schema', name: 'omascote_sports_flow', strict: true, schema } } }), signal: controller.signal });
+        const response = await fetch('https://api.openai.com/v1/responses', { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model: model.id, store: false, reasoning: { effort }, max_output_tokens: maxTokens, instructions, input, text: { verbosity: 'low', format: { type: 'json_schema', name: 'omascote_sports_flow', strict: true, schema } } }), signal: controller.signal });
         if (!response.ok)
             throw new Error(response.status === 401 ? 'A chave da IA foi recusada. O responsável precisa conferir a configuração. Seus dados continuam salvos.' : response.status === 429 ? 'A IA está ocupada. Tente novamente.' : 'A IA não respondeu. Seus dados continuam salvos.');
         const data = await response.json();
@@ -21,7 +30,10 @@ async function askLuna(instructions, input, schema, maxTokens = 1400, effort = '
             throw new Error('A leitura não foi concluída. Tente novamente ou preencha os campos.');
         const u = data.usage;
         const cached = u?.input_tokens_details?.cached_tokens || 0;
-        return { data: JSON.parse(output), usage: { inputTokens: u?.input_tokens || 0, outputTokens: u?.output_tokens || 0, estimatedCostBrl: ((u?.input_tokens || 0) - cached) * 0.2 * 6 / 1e6 + cached * 0.02 * 6 / 1e6 + (u?.output_tokens || 0) * 1.2 * 6 / 1e6 } };
+        const inputTokens = u?.input_tokens || 0;
+        const outputTokens = u?.output_tokens || 0;
+        const estimatedCostUsd = ((inputTokens - cached) * model.inputRate + cached * model.cachedRate + outputTokens * model.outputRate) / 1e6;
+        return { data: JSON.parse(output), usage: { inputTokens, outputTokens, estimatedCostBrl: estimatedCostUsd * 6 } };
     }
     finally {
         clearTimeout(timeout);
