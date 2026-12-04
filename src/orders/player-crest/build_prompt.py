@@ -22,6 +22,10 @@ def render(order):
     name = normalize_text(fields.get("player_name") or players[0].get("nome") or order.get("data"))
     if not name:
         raise ValueError("Nome do jogador ausente")
+    position = normalize_text(fields.get("player_position"))
+    number = fields.get("player_number")
+    number = normalize_text(str(number)) if number is not None else ""
+    text_lines = [value for value in (name, position, number) if value]
     other_sport = is_nonfootball_order(model)
     filename = "prompt_multiesportes.txt" if other_sport else "prompt_jogador_escudo.txt"
     base = (ROOT / filename).read_bytes().decode("utf-8").strip()
@@ -34,12 +38,12 @@ def render(order):
             base = base.replace(original, background)
     prompt = build_final_image_prompt(
         base, "", build_adjustment_block(order.get("motivo_ajuste") or ""),
-        build_visual_style_block(model), name, build_customer_notes_block(model), "", model,
+        build_visual_style_block(model), "\n".join(text_lines), build_customer_notes_block(model), "", model,
     )
     prompt += build_multisport_order_block(model)
     references = "reference-other.txt" if other_sport else "reference-football.txt"
     suffix = (ROOT / references).read_text(encoding="utf-8")
-    return prompt + suffix.replace('["__PLAYER_LITERAL__"]', json.dumps([name], ensure_ascii=False)) + COMPOSITION_RULES
+    return prompt + suffix.replace('["__PLAYER_LITERAL__"]', json.dumps(text_lines, ensure_ascii=False)) + COMPOSITION_RULES
 
 
 if __name__ == "__main__":
