@@ -2,17 +2,17 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.askLuna = askLuna;
-exports.askSolForTestChat = askSolForTestChat;
+exports.askTestChat = askTestChat;
 exports.verifySportsBrief = verifySportsBrief;
 exports.auditArtwork = auditArtwork;
 const sports_1 = require("./sports");
 const LUNA = { id: 'gpt-5.6-luna', keyVariable: 'OPENAI_API_KEY', inputRate: 0.2, cachedRate: 0.02, outputRate: 1.2 };
-const SOL = { id: 'gpt-6.2-sol', keyVariable: 'PLAYER_CREST_OPENAI_API_KEY', inputRate: 2, cachedRate: 0.1, outputRate: 10 };
+const TEST_CHAT_MODEL = { id: 'gpt-6-luna', keyVariable: 'PLAYER_CREST_OPENAI_API_KEY', inputRate: 0.1, cachedRate: 0.01, outputRate: 0.5 };
 function askLuna(instructions, input, schema, maxTokens = 1400, effort = 'none') {
     return askOpenAI(LUNA, instructions, input, schema, maxTokens, effort);
 }
-function askSolForTestChat(instructions, input, schema, maxTokens) {
-    return askOpenAI(SOL, instructions, input, schema, maxTokens, 'low');
+function askTestChat(instructions, input, schema, maxTokens) {
+    return askOpenAI(TEST_CHAT_MODEL, instructions, input, schema, maxTokens, 'low');
 }
 async function askOpenAI(model, instructions, input, schema, maxTokens, effort) {
     const key = process.env[model.keyVariable]?.trim();
