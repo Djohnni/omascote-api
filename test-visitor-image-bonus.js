@@ -13,6 +13,7 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omascote-visitor-test-"));
 process.env.OMASCOTE_DATA_DIR = dir;
 process.env.NODE_ENV = "test";
 process.env.JWT_SECRET = "local-visitor-integration-test-only";
+process.env.GOOGLE_CLIENT_ID = "local-visitor-google-fixture";
 process.env.VISITOR_IMAGE_BONUS_DAILY_LIMIT = "4";
 process.env.WEEKLY_PLANS_ENABLED = "false";
 process.env.RADAR_ENABLED = "false";
@@ -30,6 +31,59 @@ function open(key, token) {
   return injectRequest(app, { method: "POST", path: "/auth/visitor-art-bonus",
     json: { browser_key: key }, headers: bearer(token) });
 }
+
+function enter(whatsapp, senha, token, nome_time = "Nome de teste") {
+  return injectRequest(app, { method: "POST", path: "/auth/entrar", headers: bearer(token),
+    json: { whatsapp, senha, nome_time } });
+}
+
+test("Entrar creates an account or signs into the existing account after verifying the password", async () => {
+  const created = await enter("time-existente", "senha-fixture");
+  assert.equal(created.status, 200, created.text);
+  assert.equal(created.json.auth_result, "created");
+  const signIn = await enter("TIME-EXISTENTE", "senha-fixture", null, "Outro nome");
+  assert.equal(signIn.json.auth_result, "signed_in");
+  assert.equal(signIn.json.nome_time, created.json.nome_time);
+  const denied = await enter("time-existente", "senha-errada");
+  assert.equal(denied.status, 401);
+  assert.equal(denied.json.token, undefined);
+  assert.equal((await enter("email-ainda-sem-conta@example.test", "senha-fixture")).status, 400);
+
+  const visitor = await open(browserKey());
+  const saved = await enter("time-visitante-novo", "senha-fixture", visitor.json.token);
+  assert.equal(saved.json.auth_result, "saved");
+  const account = await injectRequest(app, { path: "/me", headers: bearer(saved.json.token) });
+  assert.equal(account.json.tester_image_bonus.remaining, 3);
+  assert.equal(account.json.conta_auto_pendente, false);
+});
+
+test("a new verified Google identity can save the visitor allowance and sign in again", async () => {
+  const key = browserKey();
+  const visitor = await open(key);
+  const previousFetch = global.fetch;
+  global.fetch = async url => {
+    assert.match(String(url), /^https:\/\/oauth2\.googleapis\.com\/tokeninfo\?/);
+    return new Response(JSON.stringify({ aud: process.env.GOOGLE_CLIENT_ID, sub: "fixture-visitor-google",
+      email: "visitor-google@gmail.com", email_verified: true }));
+  };
+  function enterGoogle(token) {
+    return injectRequest(app, { method: "POST", path: "/auth/google", headers: bearer(token),
+      json: { id_token: "google-fixture-token", visitor_checkout: true } });
+  }
+  try {
+    const linked = await enterGoogle(visitor.json.token);
+    assert.equal(linked.status, 200, linked.text);
+    assert.equal((await open(key)).status, 403);
+    const again = await enterGoogle();
+    assert.equal(again.status, 200, again.text);
+    const profile = await injectRequest(app, { path: "/me", headers: bearer(again.json.token) });
+    assert.equal(profile.json.tester_image_bonus.grantId, visitor.json.tester_image_bonus.grantId);
+    assert.equal(profile.json.conta_auto_pendente, false);
+    assert.equal((await enter("visitor-google@gmail.com", "senha-fixture")).status, 401);
+  } finally {
+    global.fetch = previousFetch;
+  }
+});
 
 function submit(token, id, mode = "image") {
   return injectRequest(app, { method: "POST", path: "/pedidos", headers: bearer(token), multipart: {

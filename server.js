@@ -9316,7 +9316,7 @@ app.post(
   }
 );
 
-app.post("/auth/google", async (req, res) => {
+app.post("/auth/google", authOpcional, async (req, res) => {
   try {
     const { id_token } = req.body || {};
 
@@ -9330,11 +9330,14 @@ app.post("/auth/google", async (req, res) => {
     let chaveCliente = "google_" + String(google.sub).replace(/[^\w\-]+/g, "");
     const nomeGoogle = google.name || google.given_name || "Meu time";
     const emailGoogle = google.email || "";
+    const emailVerified = google.email_verified === true || google.email_verified === "true";
 
     let c = clientes[chaveCliente];
+    let matching;
     if (!c) {
       const linked = Object.entries(clientes).filter(([, account]) =>
-        account?.login_tipo === "tester_password" && account?.tester_bonus_customer_key && account.google_id === google.sub);
+        account?.google_id === google.sub && (account.visitor_bonus_customer_key ||
+          (account.login_tipo === "tester_password" && account.tester_bonus_customer_key)));
       if (linked.length > 1) return res.status(409).json({ ok: false, code: "GOOGLE_ACCOUNT_AMBIGUOUS",
         error: "Confira a vinculacao da conta com o suporte." });
       if (linked.length === 1) {
@@ -9343,11 +9346,11 @@ app.post("/auth/google", async (req, res) => {
       }
     }
     if (!c && emailGoogle) {
-      const matching = findCustomerByEmail(emailGoogle, clientes);
+      matching = findCustomerByEmail(emailGoogle, clientes);
       if (matching?.customer?.tester_bonus_customer_key) {
         const candidate = matching.customer;
         if (candidate.login_tipo !== "tester_password" ||
-            !(google.email_verified === true || google.email_verified === "true") ||
+            !emailVerified ||
             (candidate.google_id && candidate.google_id !== google.sub)) {
           return res.status(409).json({ ok: false, code: "TESTER_GOOGLE_LINK_NOT_VERIFIED",
             error: "Entre com seu Gmail e senha. Nao foi possivel confirmar a vinculacao com o Google." });
@@ -9360,6 +9363,17 @@ app.post("/auth/google", async (req, res) => {
         clientes[chaveCliente] = c;
         writeClientes(clientes);
       }
+    }
+
+    const visitor = clientes[req.user?.whatsapp];
+    if (!c && !matching && emailGoogle && emailVerified && req.body?.visitor_checkout === true &&
+        visitor?.visitor_bonus_customer_key && isProvisionalAccount(visitor) && !visitor.google_id) {
+      chaveCliente = req.user.whatsapp;
+      c = visitor;
+      Object.assign(c, { login_tipo: "google", google_id: google.sub, email: emailGoogle,
+        email_verified: true, foto_google: google.picture || "", conta_finalizada: true,
+        finalizado_em: new Date().toISOString() });
+      writeClientes(clientes);
     }
 
     if (!c) {
@@ -9391,8 +9405,7 @@ app.post("/auth/google", async (req, res) => {
     }
 
     if (c.ativo !== true) return res.status(403).json({ ok: false, error: "Conta inativa." });
-    if (req.body?.visitor_checkout !== true &&
-        (google.email_verified === true || google.email_verified === "true") &&
+    if (req.body?.visitor_checkout !== true && !c.visitor_bonus_customer_key && emailVerified &&
         /^[^@\s]+@gmail\.com$/i.test(emailGoogle) && !c.tester_bonus_customer_key) {
       try {
         const summary = testerBonusStore.getSummary(chaveCliente);
@@ -9531,9 +9544,7 @@ app.post("/auth/auto-register", async (req, res) => {
   }
 });
 
-// Login
-app.post("/auth/register", async (req, res) => {
-  const body = req.body || {};
+async function registerPasswordAccount(body, res) {
   const whatsapp = normalizarLoginId(body.whatsapp);
   const senha = body.senha || "";
   const nome_time = String(body.nome_time || whatsapp || "").trim();
@@ -9586,19 +9597,25 @@ app.post("/auth/register", async (req, res) => {
 
   return res.json({
     ok: true,
+    auth_result: "created",
     token,
     nome_time: novo.nome_time,
     plano: novo.plano,
     ...saldoInfo,
     usados_no_ciclo: novo.usados_no_ciclo
   });
-});
+}
+app.post("/auth/register", (req, res) => registerPasswordAccount(req.body || {}, res));
 
-app.post("/auth/finalizar-conta-auto", auth, async (req, res) => {
+function isProvisionalAccount(customer) {
+  return customer?.ativo === true && customer.cadastro_automatico === true && customer.conta_finalizada !== true;
+}
+
+async function finalizePasswordAccount(req, res, input = req.body || {}) {
   try {
     const loginAtual = req.user.whatsapp;
-    const novoLogin = normalizarLoginId(req.body?.login);
-    const senha = String(req.body?.senha || "");
+    const novoLogin = normalizarLoginId(input.login);
+    const senha = String(input.senha || "");
 
     if (!novoLogin || novoLogin.length < 3) {
       return res.status(400).json({ ok:false, error:"Login muito curto" });
@@ -9626,7 +9643,7 @@ app.post("/auth/finalizar-conta-auto", auth, async (req, res) => {
       });
     }
 
-    clienteAtual.nome_time = novoLogin;
+    clienteAtual.nome_time = String(input.nome_time || novoLogin).trim() || novoLogin;
     clienteAtual.senha_hash = bcrypt.hashSync(senha, 8);
     clienteAtual.conta_finalizada = true;
     clienteAtual.finalizado_em = new Date().toISOString();
@@ -9655,6 +9672,7 @@ app.post("/auth/finalizar-conta-auto", auth, async (req, res) => {
 
     return res.json({
       ok:true,
+      auth_result:"saved",
       token,
       whatsapp: novoLogin,
       nome_time: clienteAtual.nome_time,
@@ -9669,7 +9687,8 @@ app.post("/auth/finalizar-conta-auto", auth, async (req, res) => {
       error:"Erro ao finalizar conta automática"
     });
   }
-});
+}
+app.post("/auth/finalizar-conta-auto", auth, (req, res) => finalizePasswordAccount(req, res));
 
 app.post("/auth/login", async (req, res) => {
   const body = req.body || {};
@@ -9681,6 +9700,10 @@ app.post("/auth/login", async (req, res) => {
 
   const clientes = readClientes();
   const whatsapp = resolveTesterBonusLogin(body.whatsapp, clientes, normalizarLoginId);
+  return loginWithPassword(res, clientes, whatsapp, senha);
+});
+
+async function loginWithPassword(res, clientes, whatsapp, senha) {
   const c = whatsapp ? clientes[whatsapp] : null;
 
   if (!c) {
@@ -9691,7 +9714,10 @@ app.post("/auth/login", async (req, res) => {
     return res.status(403).json({ ok: false, error: "Mensalidade inativa" });
   }
 
-  const ok = bcrypt.compareSync(senha, c.senha_hash);
+  if (!c.senha_hash && c.google_id) {
+    return res.status(401).json({ ok: false, error: "Entre com o Google para acessar esta conta." });
+  }
+  const ok = typeof c.senha_hash === "string" && c.senha_hash.length > 0 && bcrypt.compareSync(senha, c.senha_hash);
   if (!ok) {
     return res.status(401).json({ ok: false, error: "Senha incorreta" });
   }
@@ -9710,13 +9736,38 @@ app.post("/auth/login", async (req, res) => {
 
   return res.json({
     ok: true,
+    auth_result: "signed_in",
     token,
     nome_time: c.nome_time,
     plano: c.plano,
     ...saldoInfo,
     usados_no_ciclo: c.usados_no_ciclo
   });
-});
+}
+
+app.post("/auth/entrar", authOpcional, safeAsyncRoute(async (req, res) => {
+  res.set("Cache-Control", "private, no-store");
+  const identifier = typeof req.body?.whatsapp === "string" ? req.body.whatsapp.trim() : "";
+  const senha = typeof req.body?.senha === "string" ? req.body.senha : "";
+  const nome_time = typeof req.body?.nome_time === "string" ? req.body.nome_time.trim().slice(0, 120) : "";
+  if (!identifier || identifier.length > 254 || !senha || senha.length > 1024) {
+    return res.status(400).json({ ok: false, error: "Informe seu usuário ou WhatsApp e a senha." });
+  }
+
+  const clientes = readClientes();
+  const existing = resolveTesterBonusLogin(identifier, clientes, normalizarLoginId);
+  if (existing) return loginWithPassword(res, clientes, existing, senha);
+  if (identifier.includes("@")) {
+    return res.status(400).json({ ok: false,
+      error: "Para criar a conta, use o Google ou informe um nome de usuário ou WhatsApp." });
+  }
+  const login = normalizarLoginId(identifier);
+  if (login.length < 3 || login.length > 80 || senha.length < 3 || Buffer.byteLength(senha, "utf8") > 72) {
+    return res.status(400).json({ ok: false, error: "Escolha um usuário e uma senha com pelo menos 3 caracteres. A senha pode ter até 72 bytes." });
+  }
+  if (isProvisionalAccount(clientes[req.user?.whatsapp])) return finalizePasswordAccount(req, res, { login, senha, nome_time });
+  return registerPasswordAccount({ whatsapp: login, senha, nome_time }, res);
+}));
 
 app.use(createTesterBonusRouter({
   auth, isBotAdmin, readClientes, writeClientes, store: testerBonusStore,
