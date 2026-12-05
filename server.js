@@ -7934,7 +7934,7 @@ function validateOrderDownload(whatsapp, pedidoId, options = {}) {
 
   const pedidoPath = path.join(base, "pedido.json");
   const pedido = safeReadJson(pedidoPath) || {};
-  if (imagemVisitanteExigeConta(pedido, options.user || { whatsapp })) {
+  if (imagemVisitanteExigeConta(pedido, options.user || { whatsapp }, undefined, options.requireResult !== false)) {
     return { ok: false, status: 403, error: "Entre na sua conta para baixar esta imagem." };
   }
   if (pedido.pagamento_metodo === "bonus_testador") {
@@ -9520,16 +9520,22 @@ function pedidoDaCotaVisitante(pedido, source = pedido?.bonus_testador?.customer
     pedido?.pagamento_metodo === "bonus_testador" && pedido.bonus_testador?.customer_key === source;
 }
 
-function imagemVisitanteExigeConta(pedido, user, clientes) {
-  return pedidoDaCotaVisitante(pedido) && (user?.visitor_session === true ||
-    Boolean(contaDePedidoVisitante(clientes || readClientes(), user?.whatsapp)));
+function imagemVisitanteExigeConta(pedido, user, clientes, permitirVisitante = true) {
+  if (!pedidoDaCotaVisitante(pedido)) return false;
+  const contas = clientes || readClientes();
+  const key = user?.whatsapp;
+  if (contas[key]?.ativo !== true) return true;
+  const visitante = contaDePedidoVisitante(contas, key);
+  if (!visitante) return user?.visitor_session === true;
+  return !permitirVisitante || Boolean(visitante.visitor_order_owner) || pedido.bonus_testador.customer_key !== key;
 }
 
 function urlPreviaPedido(req, id, pedido) {
   const url = `${req.protocol}://${req.get("host")}/pedidos/${id}/preview`;
   if (!pedidoDaCotaVisitante(pedido)) return url;
   const iat = Math.floor(Date.now() / 300000) * 300;
-  const link = jwt.sign({ tipo: "visitor_preview", pedido: id, conta: req.user.whatsapp, iat }, JWT_SECRET, { expiresIn: "15m" });
+  const link = jwt.sign({ tipo: "visitor_preview", pedido: id, conta: req.user.whatsapp,
+    visitante: req.user.visitor_session === true, iat }, JWT_SECRET, { expiresIn: "15m" });
   return `${url}?chave=${encodeURIComponent(link)}`;
 }
 
@@ -9574,7 +9580,8 @@ app.post("/auth/visitor-art-bonus", authOpcional, safeAsyncRoute(async (req, res
   if (!browser) return res.status(400).json({ ok: false, error: "Não foi possível identificar o navegador." });
   const { login, ipHash } = browser;
   if (req.user?.whatsapp && req.user.whatsapp !== login) {
-    return res.status(409).json({ ok: false, error: "As artes de visitante ficam no acesso usado para resgatá-las." });
+    return res.status(409).json({ ok: false, code: "VISITOR_LOGIN_REQUIRED",
+      error: "As artes de visitante ficam no acesso usado para resgatá-las." });
   }
   const owner = visitorPermanentOwner(readClientes(), login);
   if (owner && owner !== login) return visitorBrowserAlreadyClaimed(res);
@@ -14243,6 +14250,7 @@ function criarPedidoHandlerAsync(categoria) {
       limparUploadsTemporarios(req.files);
       return visitorBrowserAlreadyClaimed(res);
     }
+    const visitante = Boolean(contaDePedidoVisitante(clientes, whatsapp));
     // Validate campaign state before any balance debit, including paid video.
     if (c.tester_bonus_customer_key || c.gmail_image_bonus_grant_id || c.visitor_bonus_customer_key) {
       try { testerBonusSummary(c, whatsapp); }
@@ -14596,7 +14604,7 @@ function criarPedidoHandlerAsync(categoria) {
     if (testerBonusReservation) {
       clientes = readClientes();
       c = clientes[whatsapp];
-      if (!c || c.ativo !== true) {
+      if (!c || c.ativo !== true || (visitante && (!isProvisionalAccount(c) || c.visitor_order_owner))) {
         if (testerBonusReservation.used) {
           try {
             await testerBonusStore.release({ customerKey: testerCustomerKey, orderId: idPlanejado,
@@ -14604,11 +14612,17 @@ function criarPedidoHandlerAsync(categoria) {
           } catch (error) { return testerBonusErrorResponse(res, error); }
         }
         limparUploadsTemporarios(req.files);
+        if (visitante && c?.ativo === true) return visitorBrowserAlreadyClaimed(res);
         return res.status(403).json({ ok: false, error: "Conta indisponivel." });
       }
       billingService.ensureCurrentBillingCycle(c, mesAtual);
     }
     const cobertoPeloBonusTestador = testerBonusReservation?.used === true;
+    if (visitante && !cobertoPeloBonusTestador) {
+      limparUploadsTemporarios(req.files);
+      return res.status(409).json({ ok: false, code: "VISITOR_LOGIN_REQUIRED",
+        error: "Entre na sua conta para continuar com este pedido." });
+    }
     // A tab opened before the offer changed may still display a free crest.
     const previousCrestCheckout = categoria === "escudo3d" && !cobertoPeloBonusTestador &&
       req.body?.image_price_version !== "gmail2" &&
@@ -16798,11 +16812,13 @@ app.get("/pedidos/:id/preview", (req, res) => {
   }
 
   const previewProtegidaPath = path.join(base, "preview_ia4tube.jpg");
-  if (pedidoDaCotaVisitante(readPedido(base))) {
+  const pedido = readPedido(base);
+  if (pedidoDaCotaVisitante(pedido)) {
     let link;
     try { link = jwt.verify(req.query.chave, JWT_SECRET); } catch {}
     if (link?.tipo !== "visitor_preview" || link.pedido !== pedidoId ||
-        typeof link.conta !== "string" || getPedidoBase(link.conta, pedidoId) !== base) {
+        typeof link.conta !== "string" || getPedidoBase(link.conta, pedidoId) !== base ||
+        imagemVisitanteExigeConta(pedido, {whatsapp:link.conta, visitor_session:link.visitante === true})) {
       return res.status(403).json({ ok: false, error: "Entre na sua conta para ver esta imagem." });
     }
     setPrivateDownloadHeaders(res);
@@ -16829,7 +16845,7 @@ app.get("/pedidos/:id/zip", auth, safeAsyncRoute(async (req, res) => {
 
   const pedidoPath = path.join(base, "pedido.json");
   const pedido = safeReadJson(pedidoPath) || {};
-  if (imagemVisitanteExigeConta(pedido, req.user)) return res.status(403).json({ ok: false, error: "Entre na sua conta para baixar esta imagem." });
+  if (imagemVisitanteExigeConta(pedido, req.user, undefined, false)) return res.status(403).json({ ok: false, error: "Entre na sua conta para baixar este ZIP." });
 
   const verification = await verificarAutorizacaoPedidoPlano(base, pedido);
   if (!verification.ok) return weeklyPlanOrderAccessError(res, verification);

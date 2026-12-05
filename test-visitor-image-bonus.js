@@ -203,11 +203,18 @@ test("an existing signed-in account can keep the unused part of a guest browser 
   fs.writeFileSync(path.join(orderFolder, "preview_ia4tube.jpg"), pixel);
   const info = token => injectRequest(app, { path: `/pedidos/${id}/info`, headers: bearer(token) });
   const before = await info(guest.json.token);
-  assert.equal(before.json.cadastro_pendente, true);
-  assert.equal(before.json.preview_url, null);
+  assert.equal(before.json.cadastro_pendente, false);
+  const guestPreview = new URL(before.json.preview_url);
+  assert.ok(guestPreview.searchParams.has("chave"));
+  assert.equal((await injectRequest(app, { path:guestPreview.pathname + guestPreview.search })).status, 200);
   assert.equal((await injectRequest(app, { path: `/pedidos/${id}/preview` })).status, 403);
   assert.equal((await injectRequest(app, { method:"POST", path: `/pedidos/${id}/aprovar`,
-    headers: bearer(guest.json.token) })).status, 403);
+    headers: bearer(guest.json.token) })).status, 200);
+  const download = await injectRequest(app, { method:"POST", path:`/pedidos/${id}/download-ticket`,
+    headers:bearer(guest.json.token), json:{formato:"resultado",transporte:"https"} });
+  assert.equal(download.status, 200, download.text);
+  const file = new URL(download.json.download_path,"https://fixture.invalid");
+  assert.equal((await injectRequest(app, { path:file.pathname + file.search })).status, 200);
   const account = await enter("guest-regular-claim@yahoo.com", "senha-fixture");
   assert.equal((await info(account.json.token)).status, 404);
   assert.equal((await enter("guest-regular-claim@yahoo.com", "senha-errada", guest.json.token)).status, 401);
@@ -220,6 +227,8 @@ test("an existing signed-in account can keep the unused part of a guest browser 
   const orders = await injectRequest(app, { path:"/meus-pedidos", headers: bearer(signedIn.json.token) });
   assert.ok(orders.json.pedidos.some(item => item.id === id && item.imagem_url));
   assert.equal((await info(guest.json.token)).json.preview_url, null);
+  assert.equal((await injectRequest(app, { path:guestPreview.pathname + guestPreview.search })).status, 403);
+  assert.equal((await injectRequest(app, { path:file.pathname + file.search })).status, 403);
   const authenticated = await info(signedIn.json.token);
   const preview = new URL(authenticated.json.preview_url);
   assert.ok(preview.searchParams.has("chave"));
@@ -250,17 +259,23 @@ test("same browser gets three free images across concurrent starts, replays and 
   assert.equal((await open(browserKey(), token)).status, 409);
   assert.equal((await submit(token, "visitor-video", "image_video")).status, 409);
 
+  const free = await Promise.all(["visitor-second-image", "visitor-third-image", "visitor-fourth-image"]
+    .map(id => submit(token, id, "image", false)));
+  assert.equal(free.filter(order => order.json.coberto_pelo_bonus_testador === true && order.json.pagamento_pendente === false).length, 2);
+  const fourth = free.find(order => order.status === 409);
+  assert.equal(fourth?.json.code, "VISITOR_LOGIN_REQUIRED");
+  assert.equal(fourth?.json.pedido_id, undefined);
+  const beforeSave = await injectRequest(app, { path:"/meus-pedidos", headers:bearer(token) });
+  assert.equal(beforeSave.json.pedidos.length,3);
+
   const saved = await injectRequest(app, { method: "POST", path: "/auth/finalizar-conta-auto", headers: bearer(token),
     json: { login: "visitor-saved-account", senha: "saved-account-fixture" } });
   assert.equal(saved.status, 200, saved.text);
   const account = await injectRequest(app, { path: "/me", headers: bearer(saved.json.token) });
-  assert.equal(account.json.tester_image_bonus.remaining, 2);
+  assert.equal(account.json.tester_image_bonus.remaining, 0);
   const orders = await injectRequest(app, { path: "/meus-pedidos", headers: bearer(saved.json.token) });
   assert.equal(orders.json.pedidos.some(order => order.id === result.json.pedido_id), true);
   assert.equal((await open(key)).status, 409);
-  for (const id of ["visitor-second-image", "visitor-third-image"]) {
-    assert.equal((await submit(saved.json.token, id)).json.coberto_pelo_bonus_testador, true);
-  }
   assert.equal((await submit(saved.json.token, "visitor-fourth-image")).json.code, "IMAGE_BONUS_UNAVAILABLE");
 
   const secondBrowser = await open(browserKey());
