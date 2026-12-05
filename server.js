@@ -2870,7 +2870,13 @@ function newPedidoId() {
 }
 
 function getPedidoBase(whatsapp, pedidoId) {
-  return orderStorage.getPedidoBase(PEDIDOS_DIR, whatsapp, pedidoId);
+  const own = orderStorage.getPedidoBase(PEDIDOS_DIR, whatsapp, pedidoId);
+  if (own) return own;
+  for (const source of origensPedidosVisitante(readClientes(), whatsapp)) {
+    const base = orderStorage.getPedidoBase(PEDIDOS_DIR, source, pedidoId);
+    if (base && pedidoDaCotaVisitante(readPedido(base), source)) return base;
+  }
+  return null;
 }
 
 function safeReadJson(filePath) {
@@ -3017,7 +3023,13 @@ function listPedidoBasesByWhatsapp(whatsapp) {
 }
 
 function findPedidoByClientRequestId(whatsapp, clientRequestId) {
-  return orderStorage.findPedidoByClientRequestId(PEDIDOS_DIR, whatsapp, clientRequestId);
+  const own = orderStorage.findPedidoByClientRequestId(PEDIDOS_DIR, whatsapp, clientRequestId);
+  if (own) return own;
+  for (const source of origensPedidosVisitante(readClientes(), whatsapp)) {
+    const item = orderStorage.findPedidoByClientRequestId(PEDIDOS_DIR, source, clientRequestId);
+    if (item && pedidoDaCotaVisitante(item.pedido, source)) return item;
+  }
+  return null;
 }
 
 function getPreviewLimiterIp(req) {
@@ -7922,6 +7934,9 @@ function validateOrderDownload(whatsapp, pedidoId, options = {}) {
 
   const pedidoPath = path.join(base, "pedido.json");
   const pedido = safeReadJson(pedidoPath) || {};
+  if (imagemVisitanteExigeConta(pedido, options.user || { whatsapp })) {
+    return { ok: false, status: 403, error: "Entre na sua conta para baixar esta imagem." };
+  }
   if (pedido.pagamento_metodo === "bonus_testador") {
     try {
       if (!testerBonusOrderAuthorization(pedido, whatsapp).authorized) {
@@ -9172,6 +9187,9 @@ app.post(
         });
       }
 
+      if (req.user.visitor_session === true && !isProvisionalAccount(cliente)) {
+        return res.status(401).json({ ok: false, error: "Entre na sua conta para continuar." });
+      }
       const issued = authBrowserHandoffs.issue({
         userId,
         ipAddress: getPreviewLimiterIp(req),
@@ -9301,8 +9319,10 @@ app.post(
         });
       }
 
+      const guestSession = isProvisionalAccount(cliente) ||
+        (cliente.visitor_bonus_customer_key === userId && redeemed.record.issued_at < Date.parse(cliente.finalizado_em));
       const token = jwt.sign(
-        { whatsapp: userId },
+        { whatsapp: userId, ...(guestSession ? { visitor_session: true } : {}) },
         JWT_SECRET,
         { expiresIn: remainingSessionSeconds }
       );
@@ -9422,6 +9442,10 @@ app.post("/auth/google", authOpcional, async (req, res) => {
     }
 
     if (c.ativo !== true) return res.status(403).json({ ok: false, error: "Conta inativa." });
+    if (req.body?.visitor_checkout === true && emailVerified &&
+        !vincularPedidosVisitante(clientes, req.user?.whatsapp, chaveCliente)) {
+      return visitorBrowserAlreadyClaimed(res);
+    }
     if (req.body?.visitor_checkout !== true && !c.visitor_bonus_customer_key && emailVerified &&
         /^[^@\s]+@gmail\.com$/i.test(emailGoogle) && !c.tester_bonus_customer_key) {
       try {
@@ -9476,8 +9500,58 @@ function visitorBrowserAlreadyClaimed(res) {
 }
 
 function visitorPermanentOwner(clientes, browserLogin) {
-  return Object.entries(clientes).find(([, account]) =>
+  return clientes[browserLogin]?.visitor_order_owner || Object.entries(clientes).find(([, account]) =>
     account?.visitor_bonus_customer_key === browserLogin && !isProvisionalAccount(account))?.[0];
+}
+
+function contaDePedidoVisitante(clientes, key) {
+  const account = clientes[key];
+  return /^visitante_[0-9a-f]{40}$/.test(key || "") && account?.visitor_bonus_customer_key === key && isProvisionalAccount(account)
+    ? account : null;
+}
+
+function origensPedidosVisitante(clientes, owner) {
+  const sources = clientes[owner]?.visitor_order_sources;
+  return Array.isArray(sources) ? sources.filter(source => contaDePedidoVisitante(clientes, source)?.visitor_order_owner === owner) : [];
+}
+
+function pedidoDaCotaVisitante(pedido, source = pedido?.bonus_testador?.customer_key) {
+  return /^visitante_[0-9a-f]{40}$/.test(source || "") &&
+    pedido?.pagamento_metodo === "bonus_testador" && pedido.bonus_testador?.customer_key === source;
+}
+
+function imagemVisitanteExigeConta(pedido, user, clientes) {
+  return pedidoDaCotaVisitante(pedido) && (user?.visitor_session === true ||
+    Boolean(contaDePedidoVisitante(clientes || readClientes(), user?.whatsapp)));
+}
+
+function urlPreviaPedido(req, id, pedido) {
+  const url = `${req.protocol}://${req.get("host")}/pedidos/${id}/preview`;
+  if (!pedidoDaCotaVisitante(pedido)) return url;
+  const iat = Math.floor(Date.now() / 300000) * 300;
+  const link = jwt.sign({ tipo: "visitor_preview", pedido: id, conta: req.user.whatsapp, iat }, JWT_SECRET, { expiresIn: "15m" });
+  return `${url}?chave=${encodeURIComponent(link)}`;
+}
+
+function anexarOrigemPedidosVisitante(cliente, source) {
+  const existing = Array.isArray(cliente.visitor_order_sources) ? cliente.visitor_order_sources : [];
+  cliente.visitor_order_sources = [...new Set([...existing, source])];
+}
+
+function vincularPedidosVisitante(clientes, source, target) {
+  if (source === target) return true;
+  const guest = contaDePedidoVisitante(clientes, source);
+  const account = clientes[target];
+  if (!guest || account?.ativo !== true || isProvisionalAccount(account)) return true;
+  const existingOwner = visitorPermanentOwner(clientes, source);
+  if (existingOwner && existingOwner !== target) return false;
+  if (guest.visitor_order_owner === target) return true;
+  if (!listPedidoBasesByWhatsapp(source).some(item => pedidoDaCotaVisitante(item.pedido, source))) return true;
+  guest.visitor_order_owner = target;
+  anexarOrigemPedidosVisitante(account, source);
+  if (!testerBonusSummary(account, target).granted) account.visitor_bonus_customer_key = source;
+  writeClientes(clientes);
+  return true;
 }
 
 app.post("/auth/visitor-art-bonus/status", (req, res) => {
@@ -9502,6 +9576,8 @@ app.post("/auth/visitor-art-bonus", authOpcional, safeAsyncRoute(async (req, res
   if (req.user?.whatsapp && req.user.whatsapp !== login) {
     return res.status(409).json({ ok: false, error: "As artes de visitante ficam no acesso usado para resgatá-las." });
   }
+  const owner = visitorPermanentOwner(readClientes(), login);
+  if (owner && owner !== login) return visitorBrowserAlreadyClaimed(res);
   const grant = await visitorImageBonusStore.grantVisitor(login, ipHash);
   if (grant.reason === "browser_claimed") return visitorBrowserAlreadyClaimed(res);
   if (!grant.granted) return visitorArtLimitResponse(res, grant.reason);
@@ -9522,7 +9598,7 @@ app.post("/auth/visitor-art-bonus", authOpcional, safeAsyncRoute(async (req, res
     writeClientes(clientes);
   }
   return res.json({
-    ok: true, token: jwt.sign({ whatsapp: login }, JWT_SECRET, { expiresIn: "7d" }),
+    ok: true, token: jwt.sign({ whatsapp: login, visitor_session: true }, JWT_SECRET, { expiresIn: "7d" }),
     nome_time: cliente.nome_time, plano: cliente.plano, usados_no_ciclo: cliente.usados_no_ciclo,
     tester_image_bonus: grant.summary, conta_auto_pendente: true,
     ...billingService.getBalanceFields(cliente)
@@ -9752,6 +9828,9 @@ async function finalizePasswordAccount(req, res, input = req.body || {}, emailLo
       });
     }
 
+    const visitante = contaDePedidoVisitante(clientes, loginAtual);
+    if (visitante?.visitor_order_owner) return visitorBrowserAlreadyClaimed(res);
+    const origemVisitante = visitante ? { ...visitante } : null;
     clienteAtual.nome_time = String(input.nome_time || emailLogin || novoLogin).trim() || novoLogin;
     clienteAtual.senha_hash = bcrypt.hashSync(senha, 8);
     clienteAtual.conta_finalizada = true;
@@ -9760,16 +9839,22 @@ async function finalizePasswordAccount(req, res, input = req.body || {}, emailLo
 
     if (novoLogin !== loginAtual) {
       clientes[novoLogin] = clienteAtual;
-      delete clientes[loginAtual];
+      if (origemVisitante) {
+        // The worker may still be rendering in the original folder.
+        clientes[loginAtual] = { ...origemVisitante, visitor_order_owner: novoLogin };
+        anexarOrigemPedidosVisitante(clienteAtual, loginAtual);
+      } else {
+        delete clientes[loginAtual];
 
-      try {
-        const pastaAntiga = path.join(PEDIDOS_DIR, loginAtual);
-        const pastaNova = path.join(PEDIDOS_DIR, novoLogin);
+        try {
+          const pastaAntiga = path.join(PEDIDOS_DIR, loginAtual);
+          const pastaNova = path.join(PEDIDOS_DIR, novoLogin);
 
-        if (fs.existsSync(pastaAntiga) && !fs.existsSync(pastaNova)) {
-          fs.renameSync(pastaAntiga, pastaNova);
-        }
-      } catch {}
+          if (fs.existsSync(pastaAntiga) && !fs.existsSync(pastaNova)) {
+            fs.renameSync(pastaAntiga, pastaNova);
+          }
+        } catch {}
+      }
     } else {
       clientes[loginAtual] = clienteAtual;
     }
@@ -9815,7 +9900,7 @@ app.post("/auth/login", async (req, res) => {
   return loginWithPassword(res, clientes, identity.key, senha);
 });
 
-async function loginWithPassword(res, clientes, whatsapp, senha) {
+async function loginWithPassword(res, clientes, whatsapp, senha, guest) {
   const c = whatsapp ? clientes[whatsapp] : null;
 
   if (!c) {
@@ -9833,6 +9918,7 @@ async function loginWithPassword(res, clientes, whatsapp, senha) {
   if (!ok) {
     return res.status(401).json({ ok: false, error: "Senha incorreta" });
   }
+  if (!vincularPedidosVisitante(clientes, guest, whatsapp)) return visitorBrowserAlreadyClaimed(res);
 
   const mesAtual = nowYYYYMM();
   if (c.ciclo_mes !== mesAtual) {
@@ -9870,7 +9956,7 @@ app.post("/auth/entrar", authOpcional, safeAsyncRoute(async (req, res) => {
   const identity = passwordLoginIdentity(identifier, clientes);
   if (identity.invalidEmail) return res.status(400).json({ ok: false, error: "Confira se o e-mail está completo." });
   if (identity.ambiguous) return res.status(409).json({ ok: false, error: "Este e-mail está associado a mais de uma conta. Entre com seu usuário ou WhatsApp." });
-  if (identity.key) return loginWithPassword(res, clientes, identity.key, senha);
+  if (identity.key) return loginWithPassword(res, clientes, identity.key, senha, req.user?.whatsapp);
   const login = identity.email || normalizarLoginId(identifier);
   if (!identity.email && (login.length < 3 || login.length > 80)) {
     return res.status(400).json({ ok: false, error: "Escolha um usuário com 3 a 80 caracteres." });
@@ -14124,6 +14210,10 @@ function criarPedidoHandlerAsync(categoria) {
     if (!c || !c.ativo) {
       return res.status(403).json({ ok: false, error: "Mensalidade inativa" });
     }
+    if (c.visitor_order_owner || (req.user.visitor_session === true && !isProvisionalAccount(c))) {
+      limparUploadsTemporarios(req.files);
+      return visitorBrowserAlreadyClaimed(res);
+    }
     // Validate campaign state before any balance debit, including paid video.
     if (c.tester_bonus_customer_key || c.gmail_image_bonus_grant_id || c.visitor_bonus_customer_key) {
       try { testerBonusSummary(c, whatsapp); }
@@ -15697,12 +15787,17 @@ app.get("/meus-pedidos", auth, (req, res) => {
   }
 
   const itens = listPedidoBasesByWhatsapp(whatsapp);
+  for (const source of origensPedidosVisitante(clientes, whatsapp)) {
+    itens.push(...listPedidoBasesByWhatsapp(source).filter(item => pedidoDaCotaVisitante(item.pedido, source)));
+  }
+  itens.sort((a, b) => new Date(b.criado_em) - new Date(a.criado_em));
 
   const pedidos = itens.map((item) => {
     const resultadoFinalPath = path.join(item.base, "resultado_final.png");
     const resultadoVideoPath = path.join(item.base, "resultado_video.mp4");
     const status = readOrderStatus(item.base, item.pedido.status || "novo");
     const imagemPronta = fs.existsSync(resultadoFinalPath);
+    const cadastroPendente = imagemVisitanteExigeConta(item.pedido, req.user, clientes);
     const videoVisivel = pedidoPodeAcessarVideo(req, item.pedido);
     const videoPronto = videoVisivel && fs.existsSync(resultadoVideoPath);
     const aprovadoCliente = item.pedido.aprovado_cliente === true;
@@ -15715,8 +15810,9 @@ app.get("/meus-pedidos", auth, (req, res) => {
       status,
       data: item.pedido.data || item.criado_em,
       criado_em: item.criado_em,
-      imagem_url: imagemPronta
-        ? `${req.protocol}://${req.get("host")}/pedidos/${item.id}/preview`
+      cadastro_pendente: cadastroPendente,
+      imagem_url: imagemPronta && !cadastroPendente
+        ? urlPreviaPedido(req, item.id, item.pedido)
         : null,
       imagem_pronta: imagemPronta,
       video_pronto: videoPronto,
@@ -15741,7 +15837,7 @@ app.get("/meus-pedidos", auth, (req, res) => {
       regra_pagamento_versao: item.pedido.regra_pagamento_versao || "",
       ajuste_automatico_usado: ajusteUsado,
       motivo_ajuste: item.pedido.motivo_ajuste || "",
-      pode_baixar: imagemPronta && aprovadoCliente && !pagamentoPendente,
+      pode_baixar: imagemPronta && aprovadoCliente && !pagamentoPendente && !cadastroPendente,
       pode_pedir_ajuste:
         normalizarModalidadeCriacao(item.pedido.modalidade_criacao) !== MODALIDADE_CRIACAO_ECONOMICA &&
         imagemPronta &&
@@ -16027,6 +16123,7 @@ app.post("/pedidos/:id/aprovar", auth, async (req, res) => {
 
   const pedidoPath = path.join(base, "pedido.json");
   const pedido = safeReadJson(pedidoPath) || {};
+  if (imagemVisitanteExigeConta(pedido, req.user)) return res.status(403).json({ ok: false, error: "Entre na sua conta para ver esta imagem." });
   const bonusVerification = await verificarAutorizacaoPedidoPlano(base, pedido);
   if (!bonusVerification.ok) return weeklyPlanOrderAccessError(res, bonusVerification);
 
@@ -16186,6 +16283,7 @@ app.post("/pedidos/:id/download-ticket", auth, safeAsyncRoute(async (req, res) =
   }
 
   const validated = validateOrderDownload(req.user.whatsapp, pedidoId, {
+    user: req.user,
     requireResult: formato !== "zip",
     resultFilename: formato === "video" ? "resultado_video.mp4" : "resultado_final.png"
   });
@@ -16529,6 +16627,7 @@ app.get("/pedidos/:id/download-resultado", auth, safeAsyncRoute(async (req, res)
 
   const pedidoPath = path.join(base, "pedido.json");
   const pedido = safeReadJson(pedidoPath) || {};
+  if (imagemVisitanteExigeConta(pedido, req.user)) return res.status(403).json({ ok: false, error: "Entre na sua conta para ver esta imagem." });
 
   const verification = await verificarAutorizacaoPedidoPlano(base, pedido);
   if (!verification.ok) return weeklyPlanOrderAccessError(res, verification);
@@ -16571,6 +16670,7 @@ app.get("/pedidos/:id/download-resultado", auth, safeAsyncRoute(async (req, res)
 
 // ===== INFO DO PEDIDO =====
 app.get("/pedidos/:id/info", auth, (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
   const whatsapp = req.user.whatsapp;
   const base = getPedidoBase(whatsapp, req.params.id);
 
@@ -16592,6 +16692,7 @@ app.get("/pedidos/:id/info", auth, (req, res) => {
   const status = readOrderStatus(base, "novo");
 
   const imagem_pronta = fs.existsSync(resultadoFinalPath);
+  const cadastroPendente = imagemVisitanteExigeConta(pedido, req.user);
   const videoVisivel = pedidoPodeAcessarVideo(req, pedido);
   const video_pronto = videoVisivel && fs.existsSync(resultadoVideoPath);
 
@@ -16605,8 +16706,9 @@ app.get("/pedidos/:id/info", auth, (req, res) => {
     video_generation: videoVisivel
       ? pedido.video_generation || null
       : null,
-    preview_url: imagem_pronta
-      ? `${req.protocol}://${req.get("host")}/pedidos/${req.params.id}/preview`
+    cadastro_pendente: cadastroPendente,
+    preview_url: imagem_pronta && !cadastroPendente
+      ? urlPreviaPedido(req, req.params.id, pedido)
       : null,
     aprovado_cliente: pedido.aprovado_cliente === true,
     pagamento_pendente: pedido.pagamento_pendente === true,
@@ -16626,7 +16728,7 @@ app.get("/pedidos/:id/info", auth, (req, res) => {
     regra_pagamento_versao: pedido.regra_pagamento_versao || "",
     ajuste_automatico_usado: pedido.ajuste_automatico_usado === true,
     motivo_ajuste: pedido.motivo_ajuste || "",
-    pode_baixar: imagem_pronta && pedido.aprovado_cliente === true && pedido.pagamento_pendente !== true,
+    pode_baixar: imagem_pronta && pedido.aprovado_cliente === true && pedido.pagamento_pendente !== true && !cadastroPendente,
     pode_pedir_ajuste:
       normalizarModalidadeCriacao(pedido.modalidade_criacao) !== MODALIDADE_CRIACAO_ECONOMICA &&
       imagem_pronta &&
@@ -16667,6 +16769,15 @@ app.get("/pedidos/:id/preview", (req, res) => {
   }
 
   const previewProtegidaPath = path.join(base, "preview_ia4tube.jpg");
+  if (pedidoDaCotaVisitante(readPedido(base))) {
+    let link;
+    try { link = jwt.verify(req.query.chave, JWT_SECRET); } catch {}
+    if (link?.tipo !== "visitor_preview" || link.pedido !== pedidoId ||
+        typeof link.conta !== "string" || getPedidoBase(link.conta, pedidoId) !== base) {
+      return res.status(403).json({ ok: false, error: "Entre na sua conta para ver esta imagem." });
+    }
+    setPrivateDownloadHeaders(res);
+  }
 
   if (!fs.existsSync(previewProtegidaPath)) {
     return res.status(404).json({ ok: false, error: "Imagem ainda não ficou pronta" });
@@ -16689,6 +16800,7 @@ app.get("/pedidos/:id/zip", auth, safeAsyncRoute(async (req, res) => {
 
   const pedidoPath = path.join(base, "pedido.json");
   const pedido = safeReadJson(pedidoPath) || {};
+  if (imagemVisitanteExigeConta(pedido, req.user)) return res.status(403).json({ ok: false, error: "Entre na sua conta para baixar esta imagem." });
 
   const verification = await verificarAutorizacaoPedidoPlano(base, pedido);
   if (!verification.ok) return weeklyPlanOrderAccessError(res, verification);

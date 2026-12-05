@@ -193,12 +193,42 @@ test("an account that signs in first gets its three browser images once", async 
 test("an existing signed-in account can keep the unused part of a guest browser allowance", async () => {
   const key = browserKey();
   const guest = await open(key);
-  assert.equal((await submit(guest.json.token, "guest-before-sign-in")).status, 200);
+  const requested = await submit(guest.json.token, "guest-before-sign-in");
+  assert.equal(requested.status, 200);
+  const id = requested.json.pedido_id;
+  const guestFolder = path.join(dir, "pedidos", jwt.decode(guest.json.token).whatsapp);
+  const month = fs.readdirSync(guestFolder)[0];
+  const orderFolder = path.join(guestFolder, month, id);
+  fs.writeFileSync(path.join(orderFolder, "resultado_final.png"), pixel);
+  fs.writeFileSync(path.join(orderFolder, "preview_ia4tube.jpg"), pixel);
+  const info = token => injectRequest(app, { path: `/pedidos/${id}/info`, headers: bearer(token) });
+  const before = await info(guest.json.token);
+  assert.equal(before.json.cadastro_pendente, true);
+  assert.equal(before.json.preview_url, null);
+  assert.equal((await injectRequest(app, { path: `/pedidos/${id}/preview` })).status, 403);
+  assert.equal((await injectRequest(app, { method:"POST", path: `/pedidos/${id}/aprovar`,
+    headers: bearer(guest.json.token) })).status, 403);
   const account = await enter("guest-regular-claim@yahoo.com", "senha-fixture");
-  const result = await claim(key, account.json.token);
-  assert.equal(result.status, 200, result.text);
+  assert.equal((await info(account.json.token)).status, 404);
+  assert.equal((await enter("guest-regular-claim@yahoo.com", "senha-errada", guest.json.token)).status, 401);
+  assert.equal((await info(account.json.token)).status, 404);
+  const signedIn = await enter("guest-regular-claim@yahoo.com", "senha-fixture", guest.json.token);
+  assert.equal(signedIn.status, 200, signedIn.text);
+  const result = await injectRequest(app, { path:"/me", headers: bearer(signedIn.json.token) });
   assert.equal(result.json.tester_image_bonus.grantId, guest.json.tester_image_bonus.grantId);
   assert.equal(result.json.tester_image_bonus.remaining, 2);
+  const orders = await injectRequest(app, { path:"/meus-pedidos", headers: bearer(signedIn.json.token) });
+  assert.ok(orders.json.pedidos.some(item => item.id === id && item.imagem_url));
+  assert.equal((await info(guest.json.token)).json.preview_url, null);
+  const authenticated = await info(signedIn.json.token);
+  const preview = new URL(authenticated.json.preview_url);
+  assert.ok(preview.searchParams.has("chave"));
+  assert.equal((await injectRequest(app, { path:preview.pathname + preview.search })).status, 200);
+  assert.equal((await injectRequest(app, { path:"/me", headers: bearer(preview.searchParams.get("chave")) })).status, 404);
+  assert.equal((await injectRequest(app, { method:"POST", path:`/pedidos/${id}/aprovar`,
+    headers: bearer(signedIn.json.token) })).status, 200);
+  assert.equal((await injectRequest(app, { path:`/pedidos/${id}/download-resultado`, headers:bearer(signedIn.json.token) })).status, 200);
+  assert.equal((await submit(guest.json.token, "guest-after-sign-in")).status, 409);
   assert.equal((await open(key)).json.code, "VISITOR_BROWSER_CLAIMED");
 });
 
