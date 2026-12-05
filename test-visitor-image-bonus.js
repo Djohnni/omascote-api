@@ -15,7 +15,7 @@ process.env.OMASCOTE_DATA_DIR = dir;
 process.env.NODE_ENV = "test";
 process.env.JWT_SECRET = "local-visitor-integration-test-only";
 process.env.GOOGLE_CLIENT_ID = "local-visitor-google-fixture";
-process.env.VISITOR_IMAGE_BONUS_DAILY_LIMIT = "4";
+process.env.VISITOR_IMAGE_BONUS_DAILY_LIMIT = "5";
 process.env.WEEKLY_PLANS_ENABLED = "false";
 process.env.RADAR_ENABLED = "false";
 delete process.env.DATABASE_URL;
@@ -36,6 +36,11 @@ function open(key, token) {
 function enter(whatsapp, senha, token, nome_time = "Nome de teste") {
   return injectRequest(app, { method: "POST", path: "/auth/entrar", headers: bearer(token),
     json: { whatsapp, senha, nome_time } });
+}
+
+function claim(key, token) {
+  return injectRequest(app, { method: "POST", path: "/auth/visitor-art-bonus/claim",
+    json: { browser_key: key }, headers: bearer(token) });
 }
 
 test("Entrar creates an account or signs into the existing account after verifying the password", async () => {
@@ -126,6 +131,39 @@ function submit(token, id, mode = "image") {
     files: [{ field: "escudo1", filename: "escudo.png", contentType: "image/png", data: pixel }]
   } });
 }
+
+test("an account that signs in first gets its three browser images once", async () => {
+  const first = await enter("sign-in-first@yahoo.com", "senha-fixture");
+  const second = await enter("other-on-browser@yahoo.com", "senha-fixture");
+  const key = browserKey();
+  assert.equal((await claim(key)).status, 401);
+  const initial = await claim(key, first.json.token);
+  assert.equal(initial.status, 200, initial.text);
+  assert.equal(initial.json.tester_image_bonus.remaining, 3);
+  const [repeat, otherBrowser, otherAccount] = await Promise.all([
+    claim(key, first.json.token), claim(browserKey(), first.json.token), claim(key, second.json.token)
+  ]);
+  for (const response of [repeat, otherBrowser]) {
+    assert.equal(response.json.tester_image_bonus.grantId, initial.json.tester_image_bonus.grantId);
+  }
+
+  const profile = await injectRequest(app, { path: "/me", headers: bearer(first.json.token) });
+  assert.equal(profile.json.tester_image_bonus.grantId, initial.json.tester_image_bonus.grantId);
+  assert.equal(otherAccount.json.code, "VISITOR_BROWSER_CLAIMED");
+  assert.equal((await open(key)).json.code, "VISITOR_BROWSER_CLAIMED");
+});
+
+test("an existing signed-in account can keep the unused part of a guest browser allowance", async () => {
+  const key = browserKey();
+  const guest = await open(key);
+  assert.equal((await submit(guest.json.token, "guest-before-sign-in")).status, 200);
+  const account = await enter("guest-regular-claim@yahoo.com", "senha-fixture");
+  const result = await claim(key, account.json.token);
+  assert.equal(result.status, 200, result.text);
+  assert.equal(result.json.tester_image_bonus.grantId, guest.json.tester_image_bonus.grantId);
+  assert.equal(result.json.tester_image_bonus.remaining, 2);
+  assert.equal((await open(key)).json.code, "VISITOR_BROWSER_CLAIMED");
+});
 
 test("same browser gets three free images across concurrent starts, replays and account save", async () => {
   const key = browserKey();

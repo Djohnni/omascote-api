@@ -69,6 +69,7 @@ function validateState(state) {
   }
   const requests = new Set();
   const orders = new Set();
+  const visitorAccounts = new Set();
   const activeCounts = new Map();
   for (const [key, grant] of Object.entries(state.grants)) {
     if (!isObject(grant) || typeof grant.customerKey !== "string" ||
@@ -77,10 +78,16 @@ function validateState(state) {
           !(grant.limit === GMAIL_BONUS_LIMIT && grant.campaignId === GMAIL_CAMPAIGN_ID) &&
           !(grant.limit === VISITOR_BONUS_LIMIT && grant.campaignId === VISITOR_CAMPAIGN_ID)) ||
         (grant.ipHash !== undefined && !/^[0-9a-f]{64}$/.test(grant.ipHash)) ||
+        (grant.accountKey !== undefined && (grant.campaignId !== VISITOR_CAMPAIGN_ID ||
+          typeof grant.accountKey !== "string" || !grant.accountKey)) ||
         ![undefined, 0, 1].includes(grant.legacyCrestUsed) || grant.active !== true ||
         typeof grant.campaignId !== "string" || !grant.campaignId ||
         typeof grant.actor !== "string" || !grant.actor || !validDate(grant.grantedAt)) {
       throw new Error("invalid_ledger_grant");
+    }
+    if (grant.accountKey) {
+      if (visitorAccounts.has(grant.accountKey)) throw new Error("duplicate_visitor_account");
+      visitorAccounts.add(grant.accountKey);
     }
   }
   for (const [id, usage] of Object.entries(state.usages)) {
@@ -280,13 +287,23 @@ function createTesterBonusStore(options = {}) {
     return visitorDailyLimit === 0;
   }
 
-  async function grantVisitor(customerKey, ipHash) {
+  async function grantVisitor(customerKey, ipHash, accountKey = "") {
     if (!isVisitorStore) throw new TesterBonusStoreError("TESTER_BONUS_NOT_VISITOR_STORE", 400);
     const customer = requiredString(customerKey, "customer", 300);
+    const account = accountKey ? requiredString(accountKey, "account", 300) : "";
     return mutate(state => {
       const key = customerHash(customer);
       const existing = state.grants[key];
-      if (existing) return { changed: false, value: { granted: true, summary: summaryOf(state, customer) } };
+      const forAccount = account && Object.values(state.grants).find(grant => grant.accountKey === account);
+      if (forAccount) return { changed: false, value: { granted: true,
+        customerKey: forAccount.customerKey, summary: summaryOf(state, forAccount.customerKey) } };
+      if (existing?.accountKey && existing.accountKey !== account) {
+        return { changed: false, value: { granted: false, reason: "browser_claimed" } };
+      }
+      if (existing) {
+        if (account) existing.accountKey = account;
+        return { changed: Boolean(account), value: { granted: true, customerKey: customer, summary: summaryOf(state, customer) } };
+      }
       const now = timestamp();
       if (dailyLimitReached(state, now)) return { changed: false, value: { granted: false, reason: "daily_limit" } };
       const minuteAgo = Date.parse(now) - 60000;
@@ -295,8 +312,9 @@ function createTesterBonusStore(options = {}) {
         return { changed: false, value: { granted: false, reason: "rate_limit" } };
       }
       state.grants[key] = { id: crypto.randomUUID(), customerKey: customer, campaignId: VISITOR_CAMPAIGN_ID,
-        limit: VISITOR_BONUS_LIMIT, active: true, actor: "chat-visitor", grantedAt: now, ...(ipHash ? { ipHash } : {}) };
-      return { changed: true, value: { granted: true, summary: summaryOf(state, customer) } };
+        limit: VISITOR_BONUS_LIMIT, active: true, actor: "chat-visitor", grantedAt: now,
+        ...(ipHash ? { ipHash } : {}), ...(account ? { accountKey: account } : {}) };
+      return { changed: true, value: { granted: true, customerKey: customer, summary: summaryOf(state, customer) } };
     });
   }
 

@@ -9444,25 +9444,40 @@ app.post("/auth/google", authOpcional, async (req, res) => {
   }
 });
 
+function visitorBrowserIdentity(req) {
+  const secret = req.body?.browser_key;
+  if (typeof secret !== "string" || !/^[0-9a-f]{64}$/.test(secret)) return null;
+  const hash = (scope, value) => crypto.createHmac("sha256", JWT_SECRET).update(scope + ":" + value).digest("hex");
+  const ip = getPreviewLimiterIp(req);
+  return { login: "visitante_" + hash("chat-visitor", secret).slice(0, 40), ipHash: ip ? hash("chat-visitor-ip", ip) : "" };
+}
+
+function visitorBrowserAlreadyClaimed(res) {
+  return res.status(409).json({ ok: false, code: "VISITOR_BROWSER_CLAIMED",
+    error: "As artes deste navegador já estão vinculadas. Entre na conta que você salvou." });
+}
+
+function visitorPermanentOwner(clientes, browserLogin) {
+  return Object.entries(clientes).find(([, account]) =>
+    account?.visitor_bonus_customer_key === browserLogin && !isProvisionalAccount(account))?.[0];
+}
+
 app.post("/auth/visitor-art-bonus", authOpcional, safeAsyncRoute(async (req, res) => {
   res.set("Cache-Control", "private, no-store");
-  const secret = req.body?.browser_key;
-  if (typeof secret !== "string" || !/^[0-9a-f]{64}$/.test(secret)) {
-    return res.status(400).json({ ok: false, error: "Não foi possível identificar o navegador." });
-  }
-  const hash = (scope, value) => crypto.createHmac("sha256", JWT_SECRET).update(scope + ":" + value).digest("hex");
-  const login = "visitante_" + hash("chat-visitor", secret).slice(0, 40);
+  const browser = visitorBrowserIdentity(req);
+  if (!browser) return res.status(400).json({ ok: false, error: "Não foi possível identificar o navegador." });
+  const { login, ipHash } = browser;
   if (req.user?.whatsapp && req.user.whatsapp !== login) {
     return res.status(409).json({ ok: false, error: "As artes de visitante ficam no acesso usado para resgatá-las." });
   }
-  const ip = getPreviewLimiterIp(req);
-  const grant = await visitorImageBonusStore.grantVisitor(login, ip ? hash("chat-visitor-ip", ip) : "");
+  const grant = await visitorImageBonusStore.grantVisitor(login, ipHash);
+  if (grant.reason === "browser_claimed") return visitorBrowserAlreadyClaimed(res);
   if (!grant.granted) return visitorArtLimitResponse(res, grant.reason);
 
   const clientes = readClientes();
   let cliente = clientes[login];
   if (!cliente && Object.values(clientes).some(item => item.visitor_bonus_customer_key === login)) {
-    return res.status(409).json({ ok: false, error: "As artes deste navegador já estão vinculadas. Entre na conta que você salvou." });
+    return visitorBrowserAlreadyClaimed(res);
   }
   if (cliente && (cliente.ativo !== true || cliente.conta_finalizada === true || cliente.visitor_bonus_customer_key !== login)) {
     return res.status(403).json({ ok: false, error: "Entre na conta vinculada para acessar suas artes." });
@@ -9480,6 +9495,35 @@ app.post("/auth/visitor-art-bonus", authOpcional, safeAsyncRoute(async (req, res
     tester_image_bonus: grant.summary, conta_auto_pendente: true,
     ...billingService.getBalanceFields(cliente)
   });
+}));
+
+app.post("/auth/visitor-art-bonus/claim", auth, safeAsyncRoute(async (req, res) => {
+  res.set("Cache-Control", "private, no-store");
+  const browser = visitorBrowserIdentity(req);
+  if (!browser) return res.status(400).json({ ok: false, error: "Não foi possível identificar o navegador." });
+  const accountKey = req.user.whatsapp;
+  let clientes = readClientes();
+  let account = clientes[accountKey];
+  if (account?.ativo !== true) return res.status(403).json({ ok: false, error: "Conta indisponível." });
+  const existing = testerBonusSummary(account, accountKey);
+  if (existing.granted) return res.json({ ok: true, tester_image_bonus: existing });
+  if (isProvisionalAccount(account)) return res.status(409).json({ ok: false, error: "Conclua o cadastro desta conta." });
+
+  if (visitorPermanentOwner(clientes, browser.login)) return visitorBrowserAlreadyClaimed(res);
+  const grant = await visitorImageBonusStore.grantVisitor(browser.login, browser.ipHash, accountKey);
+  if (grant.reason === "browser_claimed") return visitorBrowserAlreadyClaimed(res);
+  if (!grant.granted) return visitorArtLimitResponse(res, grant.reason);
+
+  clientes = readClientes();
+  account = clientes[accountKey];
+  if (account?.ativo !== true) return res.status(403).json({ ok: false, error: "Conta indisponível." });
+  const updated = testerBonusSummary(account, accountKey);
+  if (updated.granted) return res.json({ ok: true, tester_image_bonus: updated });
+  const owner = visitorPermanentOwner(clientes, grant.customerKey);
+  if (owner && owner !== accountKey) return visitorBrowserAlreadyClaimed(res);
+  account.visitor_bonus_customer_key = grant.customerKey;
+  writeClientes(clientes);
+  return res.json({ ok: true, tester_image_bonus: grant.summary });
 }));
 
 // Login automático invisível
