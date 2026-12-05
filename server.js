@@ -13215,6 +13215,9 @@ app.post("/creditos-artes/pix", auth, async (req, res) => {
     const customers = readClientes();
     const id = req.user.whatsapp;
     if (customers[id]?.ativo !== true) return res.status(403).json({ ok: false, error: "Conta indisponível." });
+    if (isProvisionalAccount(customers[id])) {
+      throw new ArtCreditError(409, "ART_CREDIT_ACCOUNT_REQUIRED", "Entre para guardar os créditos na sua conta.");
+    }
     const { cliente } = ensurePerfilCliente(customers, id);
     const purchase = artCreditStore.prepare(getWeeklyPlanCustomerKey(cliente), req.body?.pacote, req.body?.request_id);
     const reference = ART_PIX_REFERENCE + purchase.id;

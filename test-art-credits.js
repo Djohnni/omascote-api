@@ -78,6 +78,11 @@ test("Pix packages credit their exact quantities, then chat debits one unit of t
     const token = customer.json.token;
     const balance = async () => (await api("GET", "/me", token)).json.saldo_artes;
     const packRequest = { pacote:"imagem_4", request_id:crypto.randomUUID() };
+    const guest = await api("POST", "/auth/auto-register", null, {nome_time:"Visitante"});
+    assert.ok(guest.json.token, guest.text);
+    const guestPix = await api("POST", "/creditos-artes/pix", guest.json.token, packRequest);
+    assert.equal(guestPix.json.code, "ART_CREDIT_ACCOUNT_REQUIRED");
+    assert.equal(providerCreations, 0);
     const pix = await api("POST", "/creditos-artes/pix", token, packRequest);
     assert.equal(pix.status, 200, pix.text);
     assert.equal(pix.json.valor_pago, 18.9);
