@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
-const { clientIp, normalizeAddress } = require("./src/security/client-ip");
+const { clientIp, visitorClientIp, normalizeAddress } = require("./src/security/client-ip");
 
 function request({ forwarded, remoteAddress = "10.0.0.8", expressIp = "10.0.0.8" }) {
   return {
@@ -49,6 +49,25 @@ test("address parsing accepts valid IPv4 and IPv6 without accepting arbitrary te
   assert.equal(normalizeAddress("::ffff:203.0.113.7"), "203.0.113.7");
   assert.equal(normalizeAddress("2001:db8::1%eth0"), "2001:db8::1");
   assert.equal(normalizeAddress("not-an-ip"), null);
+});
+
+test("visitor quota uses the Render edge's client address even when forwarded hops are shared", () => {
+  const edgeRequest = ip => {
+    const headers = {
+      "x-forwarded-for": "198.51.100.10, 192.0.2.20, 192.0.2.22",
+      "cf-ray": "a65684cd1a96190c-GRU",
+      "rndr-id": "cb9be55c-171b-4f1e",
+      "cf-connecting-ip": ip
+    };
+    return { ...request({ forwarded: headers["x-forwarded-for"] }),
+      get: name => headers[name.toLowerCase()] };
+  };
+  const first = edgeRequest("203.0.113.10"), second = edgeRequest("2001:db8::11");
+  assert.equal(clientIp(first, renderConfig), clientIp(second, renderConfig));
+  assert.equal(visitorClientIp(first, renderConfig), "203.0.113.10");
+  assert.equal(visitorClientIp(second, renderConfig), "2001:db8::11");
+  assert.equal(visitorClientIp(edgeRequest("bad-ip"), renderConfig), null);
+  assert.equal(visitorClientIp(request({ forwarded: "203.0.113.9" }), renderConfig), null);
 });
 
 test("application logs never retain full forwarded chains or full client addresses", () => {

@@ -39,4 +39,16 @@ function clientIp(req, config = {}) {
   return normalizeAddress(req.ip) || socketAddress || "unknown";
 }
 
-module.exports = { clientIp, firstForwardedAddress, forwardedAddresses, normalizeAddress };
+function visitorClientIp(req, config = {}) {
+  if (config.trustedProxyProvider !== "render") return clientIp(req, config);
+
+  // Render's public edge supplies these headers after passing through Cloudflare.
+  // The address of an internal proxy must never own a visitor's free-art quota.
+  const ray = req.get("CF-Ray") || "";
+  const requestId = req.get("Rndr-Id") || "";
+  if (!/^[a-f0-9]{16,32}-[A-Z]{3}$/i.test(ray) ||
+      !/^[a-f0-9-]{16,64}$/i.test(requestId)) return null;
+  return normalizeAddress(req.get("CF-Connecting-IP"));
+}
+
+module.exports = { clientIp, visitorClientIp, firstForwardedAddress, forwardedAddresses, normalizeAddress };

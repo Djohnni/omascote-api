@@ -54,7 +54,7 @@ const { createPool, checkDatabase, getMigrationStatus } = require("./src/db/pool
 const { migrate } = require("./src/db/migrate");
 const { createRadarObservability } = require("./src/observability/radar-observability");
 const { createHealthRouter } = require("./src/health/health.routes");
-const { clientIp: resolveClientIp } = require("./src/security/client-ip");
+const { clientIp: resolveClientIp, visitorClientIp } = require("./src/security/client-ip");
 const { createFriendliesRouter } = require("./src/friendlies/friendlies.routes");
 const { createRadarIdentityRouter } = require("./src/friendlies/radar-identity.routes");
 const {
@@ -2754,6 +2754,7 @@ function testerBonusErrorResponse(res, error) {
 }
 
 function visitorArtLimitResponse(res, reason) {
+  console.info("[artes_visitante] Cota indisponível:", reason);
   if (reason === "ip_claimed") {
     return res.status(409).json({ ok: false, code: "VISITOR_IP_CLAIMED",
       error: "Esta conexão já recebeu as 3 artes grátis. Confira o preço para continuar com o pedido." });
@@ -9489,7 +9490,7 @@ function visitorBrowserIdentity(req) {
   const secret = req.body?.browser_key;
   if (typeof secret !== "string" || !/^[0-9a-f]{64}$/.test(secret)) return null;
   const hash = (scope, value) => crypto.createHmac("sha256", JWT_SECRET).update(scope + ":" + value).digest("hex");
-  const ip = getPreviewLimiterIp(req);
+  const ip = visitorClientIp(req, radarConfig);
   return { login: "visitante_" + hash("chat-visitor", secret).slice(0, 40),
     ipHash: ip && ip !== "unknown" ? hash("chat-visitor-ip", ip) : "" };
 }
@@ -9580,6 +9581,7 @@ app.post("/auth/visitor-art-bonus", authOpcional, safeAsyncRoute(async (req, res
   if (!browser) return res.status(400).json({ ok: false, error: "Não foi possível identificar o navegador." });
   const { login, ipHash } = browser;
   if (req.user?.whatsapp && req.user.whatsapp !== login) {
+    console.info("[artes_visitante] Sessão não corresponde ao navegador");
     return res.status(409).json({ ok: false, code: "VISITOR_LOGIN_REQUIRED",
       error: "As artes de visitante ficam no acesso usado para resgatá-las." });
   }
