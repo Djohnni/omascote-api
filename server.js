@@ -20,6 +20,8 @@ const resultScenarioRegistry = require("./src/orders/result-scenario-registry");
 const uploadContentHash = require("./src/orders/upload-content-hash");
 const billingService = require("./src/billing/billing.service");
 const { createTesterBonusStore, TESTER_BONUS_ELIGIBLE_PRODUCTS } = require("./src/tester-bonus/tester-bonus.store");
+const { CATALOG: ART_CREDIT_PACKAGES, UNIT_CENTS: ART_UNIT_CENTS, REFERENCE_PREFIX: ART_PIX_REFERENCE,
+  ArtCreditError, createArtCreditsStore } = require("./src/billing/art-credits");
 const { createTesterBonusRouter, resolveTesterBonusLogin, findCustomerByEmail, normalizeEmail } = require("./src/tester-bonus/tester-bonus.routes");
 const { createWeeklyPlansRepository } = require("./src/plans/weekly-plans.repository");
 const {
@@ -163,6 +165,7 @@ const playerCrestQueue = playerCrest.createQueue({
   onFailure: registrarFalhaImagemJogador
 });
 const regularImageBonusStore = createTesterBonusStore({ dataDir: DATA_DIR });
+const artCreditStore = createArtCreditsStore({ dataDir: DATA_DIR, writeJsonAtomic });
 const visitorImageBonusStore = createTesterBonusStore({
   dataDir: DATA_DIR,
   visitorDailyLimit: Number(process.env.VISITOR_IMAGE_BONUS_DAILY_LIMIT ?? 500)
@@ -3968,6 +3971,9 @@ async function registrarFalhaImagemJogador(base, pedido, reason) {
   const orderId = String(pedido.id);
   const now = new Date().toISOString();
   const firstDelivery = !pedido.resultado_enviado_em && !pedido.baixado_cliente;
+  if (firstDelivery && pedido.pagamento_metodo === "creditos_artes") {
+    artCreditStore.returnCredit(pedido.credito_arte?.owner, orderId);
+  }
   if (firstDelivery && pedido.pagamento_metodo === "bonus_testador" && !pedido.bonus_testador_cota_devolvida) {
     const returned = await testerBonusStore.release({ customerKey: pedido.bonus_testador?.customer_key,
       orderId, usageId: pedido.bonus_testador?.uso_id, reason });
@@ -4264,6 +4270,11 @@ async function bloquearPedidosPlanoEstornados({ orderIds, reason, at }) {
 
 async function verificarAutorizacaoPedidoPlano(base, pedido = null) {
   const current = pedido || readPedido(base);
+  if (current?.pagamento_metodo === "creditos_artes") {
+    try {
+      return { ok: artCreditStore.charged(current.credito_arte?.owner, current.id), tester: true };
+    } catch { return { ok: false, tester: true, temporary: true }; }
+  }
   if (current?.pagamento_metodo === "bonus_testador") {
     try {
       const authorization = testerBonusOrderAuthorization(current);
@@ -9914,6 +9925,7 @@ app.get("/me", auth, (req, res) => {
     senha_temporaria: c.senha_temporaria === true,
     tester_bonus_admin: isBotAdmin(req),
     tester_image_bonus: testerImageBonus,
+    saldo_artes: artCreditStore.balance(perfilId ? `profile:${perfilId}` : ""),
     plano: c.plano,
     ...saldoInfo,
     usados_no_ciclo: c.usados_no_ciclo,
@@ -13170,6 +13182,84 @@ app.post("/comprar-creditos", auth, async (req, res) => {
   }
 });
 
+function respondArtCreditError(res, error) {
+  return res.status(error instanceof ArtCreditError ? error.status : 503).json({
+    ok: false,
+    code: error instanceof ArtCreditError ? error.code : "ART_CREDIT_UNAVAILABLE",
+    error: error instanceof ArtCreditError ? error.message : "Não foi possível atualizar os créditos agora. Tente novamente."
+  });
+}
+
+async function artCreditPixPayment(id, { payload, requestId } = {}) {
+  if (!MP_ACCESS_TOKEN || (id && !/^\d{1,30}$/.test(String(id)))) {
+    throw new ArtCreditError(503, "ART_CREDIT_PIX_UNAVAILABLE", "O Pix está indisponível agora. Tente novamente.");
+  }
+  const response = await fetch("https://api.mercadopago.com/v1/payments" + (id ? "/" + id : ""), {
+    method: payload ? "POST" : "GET",
+    headers: { Authorization: "Bearer " + MP_ACCESS_TOKEN,
+      ...(payload ? { "Content-Type": "application/json", "X-Idempotency-Key": requestId } : {}) },
+    ...(payload ? { body: JSON.stringify(payload) } : {}),
+    signal: AbortSignal.timeout(15000)
+  });
+  if (!response.ok) throw new ArtCreditError(503, "ART_CREDIT_PIX_UNAVAILABLE", "O Pix está indisponível agora. Tente novamente.");
+  return response.json();
+}
+
+app.get("/creditos-artes/catalogo", (req, res) => {
+  res.json({ ok: true, pacotes: ART_CREDIT_PACKAGES, unidade_centavos: ART_UNIT_CENTS });
+});
+
+app.post("/creditos-artes/pix", auth, async (req, res) => {
+  res.set("Cache-Control", "private, no-store");
+  try {
+    const customers = readClientes();
+    const id = req.user.whatsapp;
+    if (customers[id]?.ativo !== true) return res.status(403).json({ ok: false, error: "Conta indisponível." });
+    const { cliente } = ensurePerfilCliente(customers, id);
+    const purchase = artCreditStore.prepare(getWeeklyPlanCustomerKey(cliente), req.body?.pacote, req.body?.request_id);
+    const reference = ART_PIX_REFERENCE + purchase.id;
+    const label = purchase.kind === "video" ? "vídeo" : "imagem";
+    const payment = await artCreditPixPayment(purchase.paymentId, purchase.paymentId ? {} : {
+      requestId: purchase.id,
+      payload: {
+        transaction_amount: purchase.cents / 100,
+        description: `O Mascote · ${purchase.quantity} ${purchase.quantity === 1 ? label : purchase.kind === "video" ? "vídeos" : "imagens"}`,
+        payment_method_id: "pix",
+        payer: { email: cliente.email_verified === true && cliente.email ? cliente.email : "cliente@ia4tube.com.br" },
+        external_reference: reference,
+        metadata: { tipo: "artes_pix", pacote: purchase.packageId },
+        notification_url: `${PUBLIC_API_BASE_URL}/webhook/mercadopago?artes_pix=1`
+      }
+    });
+    if (payment.external_reference !== reference) {
+      throw new ArtCreditError(409, "ART_CREDIT_PAYMENT_MISMATCH", "Não foi possível validar o pagamento do pacote.");
+    }
+    const updated = artCreditStore.applyPayment(payment);
+    const qr = payment.point_of_interaction?.transaction_data || {};
+    return res.json({ ok: true, compra_id: updated.id, status: updated.status, tipo_arte: updated.kind, quantidade: updated.quantity,
+      valor_pago: updated.cents / 100, pix_copia_cola: qr.qr_code || "", qr_code_base64: qr.qr_code_base64 || "" });
+  } catch (error) { return respondArtCreditError(res, error); }
+});
+
+app.get("/creditos-artes/compras/:id", auth, async (req, res) => {
+  res.set("Cache-Control", "private, no-store");
+  try {
+    const cliente = readClientes()[req.user.whatsapp];
+    let purchase = artCreditStore.getPurchase(req.params.id);
+    if (cliente?.ativo !== true || !purchase || purchase.owner !== getWeeklyPlanCustomerKey(cliente)) {
+      return res.status(404).json({ ok: false, error: "Compra não encontrada." });
+    }
+    if (purchase.status === "pending" && purchase.paymentId) {
+      const payment = await artCreditPixPayment(purchase.paymentId);
+      if (payment.external_reference !== ART_PIX_REFERENCE + purchase.id) {
+        throw new ArtCreditError(409, "ART_CREDIT_PAYMENT_MISMATCH", "Não foi possível validar o pagamento do pacote.");
+      }
+      purchase = artCreditStore.applyPayment(payment);
+    }
+    return res.json({ ok: true, status: purchase.status, saldo_artes: artCreditStore.balance(purchase.owner) });
+  } catch (error) { return respondArtCreditError(res, error); }
+});
+
 app.post("/comprar-creditos-pix", auth, async (req, res) => {
   try {
     if (!MP_ACCESS_TOKEN) {
@@ -13282,6 +13372,14 @@ app.post("/webhook/mercadopago", async (req, res) => {
 
     if (!paymentId) {
       return res.json({ ok: true });
+    }
+
+    if (!notificacaoOrder && (req.query?.artes_pix === "1" || artCreditStore.paymentKnown(paymentId))) {
+      try {
+        const payment = await artCreditPixPayment(String(paymentId));
+        const order = artCreditStore.applyPayment(payment);
+        return res.json({ ok: true, status: order?.status || "ignored" });
+      } catch (error) { return respondArtCreditError(res, error); }
     }
 
     if (notificacaoOrder) {
@@ -13442,6 +13540,16 @@ app.post("/webhook/mercadopago", async (req, res) => {
       writeMpProcessados(processados);
 
       return res.json({ ok: true, status: pagamento.status || "ignorado" });
+    }
+
+    if (!notificacaoOrder && String(pagamento.external_reference || "").startsWith(ART_PIX_REFERENCE)) {
+      processados = readMpProcessados();
+      delete processados[paymentId];
+      writeMpProcessados(processados);
+      try {
+        const purchase = artCreditStore.applyPayment(pagamento);
+        return res.json({ ok: true, status: purchase.status });
+      } catch (error) { return respondArtCreditError(res, error); }
     }
 
     if (pagamento.status !== "approved") {
@@ -14117,6 +14225,12 @@ function criarPedidoHandlerAsync(categoria) {
         }
 
         const replayStatus = readOrderStatus(pedidoExistente.base, "");
+        if (pedidoExistente.pedido?.pagamento_metodo === "creditos_artes" &&
+            (!replayStatus || replayStatus === "preparando_pagamento")) {
+          const authorization = await verificarAutorizacaoPedidoPlano(pedidoExistente.base, pedidoExistente.pedido);
+          if (!authorization.ok) return weeklyPlanOrderAccessError(res, authorization);
+          writeOrderStatus(pedidoExistente.base, orderStatus.ORDER_STATUS.NOVO);
+        }
         if (pedidoExistente.pedido?.pagamento_metodo === "bonus_testador") {
           try {
             const authorization = testerBonusOrderAuthorization(pedidoExistente.pedido, whatsapp);
@@ -14283,8 +14397,10 @@ function criarPedidoHandlerAsync(categoria) {
     let idPlanejado = orderStorage.newPedidoId();
     let testerBonusReservation = null;
     const testerCustomerKey = testerBonusCustomerKey(c, whatsapp);
+    const bonusOptions = testerBonusRequestOptions(categoria, fields, req.body, internalVeoOrder.patch);
+    const artCheckout = req.body?.art_credit_checkout === "1" && TESTER_BONUS_ELIGIBLE_PRODUCTS.includes(categoria);
+    const artKind = bonusOptions.isVideo ? "video" : "image";
     try {
-      const bonusOptions = testerBonusRequestOptions(categoria, fields, req.body, internalVeoOrder.patch);
       if (TESTER_BONUS_ELIGIBLE_PRODUCTS.includes(categoria) &&
           !bonusOptions.isVideo && !bonusOptions.hasPaidAddon && testerBonusSummary(c, whatsapp).granted) {
         testerBonusReservation = await testerBonusStore.reserve({
@@ -14365,7 +14481,7 @@ function criarPedidoHandlerAsync(categoria) {
     const modalidadeCriacao = req.fotoJogosBatchItem === true
       ? normalizarModalidadeCriacao(req.body?.modalidade_criacao)
       : MODALIDADE_CRIACAO_COM_SUPORTE;
-    const custoPedidoComSuporte = getCustoPedidoComAdicionais(categoria, c, fields);
+    const custoPedidoComSuporte = artCheckout ? ART_UNIT_CENTS[artKind] / 100 : getCustoPedidoComAdicionais(categoria, c, fields);
     const custoPedido = internalVeoOrder.patch?.video_generation?.scene_id ? custoPedidoComSuporte :
       calcularCustoPedidoPorModalidade(custoPedidoComSuporte, modalidadeCriacao);
     const pedidoAssistente = req.fotoJogosBatchItem === true || req.body?.assistente_lote === true;
@@ -14650,6 +14766,22 @@ function criarPedidoHandlerAsync(categoria) {
     }
 
     const cobertoPeloPlano = planoReserva?.used === true;
+    let artDebit = null;
+    if (artCheckout && custoEfetivoPedido > 0 && !cobertoPeloBonusTestador && !cobertoPeloPlano && !cupomAplicado) {
+      try {
+        artDebit = artCreditStore.charge({ owner: getWeeklyPlanCustomerKey(c), orderId: idPlanejado,
+          requestId: dedupeMeta.clientRequestId || dedupeMeta.key, kind: artKind, payloadHash: dedupeMeta.payloadHash });
+        if (artDebit) idPlanejado = artDebit.orderId;
+        else if (req.body?.art_credit_required === "1") {
+          throw new ArtCreditError(409, "ART_CREDIT_INSUFFICIENT", "Confira o saldo de artes e confirme o valor antes de enviar novamente.");
+        }
+      } catch (error) {
+        limparUploadsTemporarios(req.files);
+        rejectOrderCreateDedupe(dedupeMeta.key, dedupeEntry, error);
+        if (cupomLockAtivo) liberarLockCupomJogadorEscudo();
+        return respondArtCreditError(res, error);
+      }
+    }
     const transacaoSaldoExistente = findSaldoDebitTransaction(
       getClienteUserId(c, whatsapp),
       dedupeMeta.clientRequestId,
@@ -14660,7 +14792,7 @@ function criarPedidoHandlerAsync(categoria) {
       !!transacaoSaldoExistente;
     const decisaoPagamento = decidirPagamentoAntesDaCriacao({
       valor: custoEfetivoPedido,
-      cobertoPeloPlano,
+      cobertoPeloPlano: cobertoPeloPlano || Boolean(artDebit),
       temSaldoDisponivel
     });
     const pagamentoAntecipadoObrigatorio =
@@ -14692,7 +14824,7 @@ function criarPedidoHandlerAsync(categoria) {
       ? normalizarFotoJogosBatchId(req.body?.batch_id || "")
       : "";
     const camisetaTimeAdicional = categoria === "contratacao" && contratacaoTemCamiseta(fields);
-    const valorAdicionalCamiseta = camisetaTimeAdicional
+    const valorAdicionalCamiseta = camisetaTimeAdicional && !artCheckout
       ? CONTRATACAO_CAMISETA_ADICIONAL
       : 0;
     const planoConfirmadoEm = cobertoPeloPlano ? new Date().toISOString() : "";
@@ -14717,6 +14849,10 @@ function criarPedidoHandlerAsync(categoria) {
       ...(cobertoPeloBonusTestador ? buildTesterBonusCoveredOrderPatch({
         customerKey: testerCustomerKey, reservation: testerBonusReservation, value: custoPedido
       }) : {}),
+      ...(artDebit ? { pagamento_pendente: false, valor_pendente: 0, pagamento_metodo: "creditos_artes",
+        credito_arte: { owner: artDebit.owner, tipo: artKind },
+        pagamento_confirmado_em: new Date().toISOString(),
+        pagamento_info: { tipo: "creditos_artes", status: "approved", valor_pago: 0 } } : {}),
       ...(internalVeoOrder.patch || {})
     };
 
@@ -14748,6 +14884,13 @@ function criarPedidoHandlerAsync(categoria) {
       });
 
       rejectOrderCreateDedupe(dedupeMeta.key, dedupeEntry, e);
+
+      if (artDebit) {
+        const plannedBase = orderService.buildOrderBasePath({ pedidosDir: PEDIDOS_DIR, whatsapp, mesAtual, id: idPlanejado });
+        if (readPedido(plannedBase)?.pagamento_metodo !== "creditos_artes") {
+          artCreditStore.returnCredit(artDebit.owner, idPlanejado);
+        }
+      }
 
       if (cobertoPeloBonusTestador) {
         const plannedBase = orderService.buildOrderBasePath({ pedidosDir: PEDIDOS_DIR,
@@ -14862,6 +15005,9 @@ function criarPedidoHandlerAsync(categoria) {
     } else if (cobertoPeloPlano) {
       Object.assign(draft.pedido, planoOrderPatch);
       orderService.orderStorage.writeOrder(draft.base, draft.pedido);
+    } else if (artDebit) {
+      draft.pedido.pagamento_pendente = false;
+      draft.pedido.valor_pendente = 0;
     } else if (temSaldoSuficiente) {
       const saldoChargeInfo = aplicarCobrancaPedidoComLedger({
         cliente: c,
@@ -17235,6 +17381,11 @@ app.post("/bot/suporte/erro-pedido", auth, safeAsyncRoute(async (req, res) => {
           "timeout",
           "erro_upload_resultado"
         ].some(codigo => motivoNormalizado.includes(codigo));
+        if (falhaTecnica && pedidoData.pagamento_metodo === "creditos_artes" &&
+            !fs.existsSync(path.join(basePedido, "resultado_final.png")) &&
+            !pedidoData.resultado_enviado_em && pedidoData.baixado_cliente !== true) {
+          artCreditStore.returnCredit(pedidoData.credito_arte?.owner, String(pedido_id));
+        }
         if (falhaTecnica && pedidoData.pagamento_metodo === "bonus_testador" &&
             !fs.existsSync(path.join(basePedido, "resultado_final.png")) &&
             !pedidoData.resultado_enviado_em && pedidoData.baixado_cliente !== true) {
