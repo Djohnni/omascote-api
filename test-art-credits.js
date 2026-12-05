@@ -132,3 +132,40 @@ test("Pix packages credit their exact quantities, then chat debits one unit of t
     assert.deepEqual(await balance(), { image:3, video:0 });
   } finally { global.fetch = previousFetch; }
 });
+
+test("Web Shell administrator can grant three images once to one existing account", async () => {
+  const email = "courtesy-fixture@example.com";
+  const recipient = await api("POST", "/auth/register", null, { whatsapp:"cortesia-test", senha:"test-senha" });
+  assert.equal(recipient.status, 200, recipient.text);
+  const customers = path.join(data, "clientes.json");
+  const accounts = JSON.parse(fs.readFileSync(customers, "utf8"));
+  accounts["cortesia-test"].email = email;
+  fs.writeFileSync(customers, JSON.stringify(accounts));
+
+  const admin = require("jsonwebtoken").sign({ whatsapp:process.env.BOT_ADMIN_WHATSAPP || "15991120599" },
+    process.env.JWT_SECRET, { expiresIn:"2m" });
+  const endpoint = "/admin/creditos-artes/conceder";
+  const payload = { email, quantidade:3, request_id:crypto.randomUUID() };
+  assert.equal((await api("POST", endpoint, recipient.json.token, payload)).status, 403);
+  const external = await injectRequest(app, { method:"POST", path:endpoint, remoteAddress:"198.51.100.15",
+    headers:tokenHeaders(admin), json:payload });
+  assert.equal(external.status, 404);
+  const first = await api("POST", endpoint, admin, payload);
+  assert.equal(first.status, 200, first.text);
+  assert.deepEqual(first.json.before, { image:0, video:0 });
+  assert.deepEqual(first.json.after, { image:3, video:0 });
+  assert.equal(first.json.replayed, false);
+  const replay = await api("POST", endpoint, admin, payload);
+  assert.deepEqual(replay.json.after, { image:3, video:0 });
+  assert.equal(replay.json.replayed, true);
+  assert.equal((await api("POST", endpoint, admin, { ...payload, quantidade:4 })).status, 409);
+
+  const balance = async () => (await api("GET", "/me", recipient.json.token)).json.saldo_artes;
+  assert.deepEqual(await balance(), { image:3, video:0 });
+  const image = await order(recipient.json.token, "courtesy-credit-order", false, true);
+  assert.equal(image.json.pagamento_pendente, false);
+  assert.deepEqual(await balance(), { image:2, video:0 });
+  const video = await order(recipient.json.token, "courtesy-video-order", true);
+  assert.equal(video.json.pagamento_pendente, true);
+  assert.deepEqual(await balance(), { image:2, video:0 });
+});

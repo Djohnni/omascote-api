@@ -37,11 +37,15 @@ function createArtCreditsStore({ dataDir, writeJsonAtomic }) {
     let raw;
     try { raw = fs.readFileSync(file, "utf8"); }
     catch (error) {
-      if (error.code === "ENOENT") return { version: 1, purchases: {}, charges: {} };
+      if (error.code === "ENOENT") return { version: 1, purchases: {}, charges: {}, grants: {} };
       throw error;
     }
     const data = JSON.parse(raw);
     if (data.version !== 1 || !data.purchases || !data.charges) throw new Error("invalid_art_credit_ledger");
+    if (!Object.hasOwn(data, "grants")) data.grants = {};
+    if (!data.grants || typeof data.grants !== "object" || Array.isArray(data.grants)) {
+      throw new Error("invalid_art_credit_grants");
+    }
     return data;
   }
 
@@ -51,15 +55,39 @@ function createArtCreditsStore({ dataDir, writeJsonAtomic }) {
     for (const payment of Object.values(state.purchases)) {
       if (payment.owner === owner && payment.status === "credited") count[payment.kind] += payment.quantity;
     }
+    for (const grant of Object.values(state.grants)) {
+      if (grant.owner === owner) count.image += grant.quantity;
+    }
     for (const charge of Object.values(state.charges)) {
       if (charge.owner === owner && !charge.returned) count[charge.kind]--;
     }
     return count;
   }
 
-  function balance(owner) {
-    const count = totals(read(), owner);
+  function available(state, owner) {
+    const count = totals(state, owner);
     return { image: Math.max(0, count.image), video: Math.max(0, count.video) };
+  }
+
+  function balance(owner) { return available(read(), owner); }
+
+  function grantImages({ owner, requestId, quantity, actor }) {
+    if (!owner || typeof requestId !== "string" || !UUID.test(requestId) ||
+        !Number.isInteger(quantity) || quantity < 1 || quantity > 20 || !actor) {
+      throw new ArtCreditError(400, "ART_CREDIT_INVALID_GRANT", "Informe a quantidade e o identificador da cortesia.");
+    }
+    const state = read();
+    const before = available(state, owner);
+    const id = requestId.toLowerCase();
+    const previous = state.grants[id];
+    if (previous && (previous.owner !== owner || previous.quantity !== quantity)) {
+      throw new ArtCreditError(409, "ART_CREDIT_GRANT_CONFLICT", "Este identificador já foi usado em outra cortesia.");
+    }
+    if (!previous) {
+      state.grants[id] = { owner, quantity, actor, createdAt: new Date().toISOString() };
+      writeJsonAtomic(file, state);
+    }
+    return { quantity, replayed: Boolean(previous), before, after: available(state, owner) };
   }
 
   function prepare(owner, packageId, requestId) {
@@ -149,7 +177,7 @@ function createArtCreditsStore({ dataDir, writeJsonAtomic }) {
     return Boolean(debit && debit.owner === owner && !debit.returned);
   }
 
-  return { balance, prepare, getPurchase, paymentKnown, applyPayment, charge, returnCredit, charged };
+  return { balance, grantImages, prepare, getPurchase, paymentKnown, applyPayment, charge, returnCredit, charged };
 }
 
 module.exports = { CATALOG, UNIT_CENTS, REFERENCE_PREFIX, ArtCreditError, createArtCreditsStore };

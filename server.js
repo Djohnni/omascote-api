@@ -13209,6 +13209,33 @@ app.get("/creditos-artes/catalogo", (req, res) => {
   res.json({ ok: true, pacotes: ART_CREDIT_PACKAGES, unidade_centavos: ART_UNIT_CENTS });
 });
 
+// Operator requests use the Web Shell and the existing administrator identity.
+app.post("/admin/creditos-artes/conceder", (req, res, next) => {
+  if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress) || req.get("x-forwarded-for")) {
+    return res.sendStatus(404);
+  }
+  return next();
+}, auth, (req, res) => {
+  res.set("Cache-Control", "private, no-store");
+  if (!isBotAdmin(req)) return res.status(403).json({ ok: false, error: "Acesso administrativo necessário." });
+  const email = normalizeEmail(req.body?.email);
+  if (!email) return res.status(400).json({ ok: false, error: "Informe o e-mail da conta." });
+  try {
+    const customers = readClientes();
+    const account = findCustomerByEmail(email, customers);
+    if (!account || account.customer?.ativo !== true || isProvisionalAccount(account.customer)) {
+      return res.status(404).json({ ok: false, error: "Conta ativa não encontrada." });
+    }
+    const { cliente } = ensurePerfilCliente(customers, account.customerKey);
+    const grant = artCreditStore.grantImages({ owner: getWeeklyPlanCustomerKey(cliente), actor: req.user.whatsapp,
+      requestId: req.body?.request_id, quantity: req.body?.quantidade });
+    return res.json({ ok: true, email, ...grant });
+  } catch (error) {
+    if (error.code === "EMAIL_ACCOUNT_AMBIGUOUS") return res.status(409).json({ ok: false, error: error.message });
+    return respondArtCreditError(res, error);
+  }
+});
+
 app.post("/creditos-artes/pix", auth, async (req, res) => {
   res.set("Cache-Control", "private, no-store");
   try {
