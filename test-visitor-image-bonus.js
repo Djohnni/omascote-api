@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { randomBytes } = require("node:crypto");
+const jwt = require("jsonwebtoken");
 const { injectRequest } = require("./test-support/inject-request");
 const { createTesterBonusStore } = require("./src/tester-bonus/tester-bonus.store");
 
@@ -47,7 +48,7 @@ test("Entrar creates an account or signs into the existing account after verifyi
   const denied = await enter("time-existente", "senha-errada");
   assert.equal(denied.status, 401);
   assert.equal(denied.json.token, undefined);
-  assert.equal((await enter("email-ainda-sem-conta@example.test", "senha-fixture")).status, 400);
+  assert.equal((await enter("email-incompleto@", "senha-fixture")).status, 400);
 
   const visitor = await open(browserKey());
   const saved = await enter("time-visitante-novo", "senha-fixture", visitor.json.token);
@@ -55,6 +56,38 @@ test("Entrar creates an account or signs into the existing account after verifyi
   const account = await injectRequest(app, { path: "/me", headers: bearer(saved.json.token) });
   assert.equal(account.json.tester_image_bonus.remaining, 3);
   assert.equal(account.json.conta_auto_pendente, false);
+});
+
+test("Yahoo addresses work for new signups, repeat sign-in, and legacy usernames", async () => {
+  const address = "torcedor-fixture@yahoo.com";
+  const password = "senha-do-email-fixture";
+  const created = await enter(address, password, null, address);
+  assert.equal(created.status, 200, created.text);
+  assert.equal(created.json.auth_result, "created");
+  assert.equal(created.json.nome_time, "Meu time");
+  const owner = jwt.decode(created.json.token).whatsapp;
+  const clientes = JSON.parse(fs.readFileSync(path.join(dir, "clientes.json"), "utf8"));
+  assert.equal(clientes[owner].email_login, address);
+  assert.equal(clientes[owner].email, undefined);
+  const again = await enter(" " + address.toUpperCase() + " ", password);
+  assert.equal(again.json.auth_result, "signed_in");
+  assert.equal(jwt.decode(again.json.token).whatsapp, owner);
+  assert.equal((await enter(address, "senha-errada")).status, 401);
+  const signIn = await injectRequest(app, { method: "POST", path: "/auth/login", json: { whatsapp: address, senha: password } });
+  assert.equal(jwt.decode(signIn.json.token).whatsapp, owner);
+
+  const legacyAddress = "torcedor-antigo@yahoo.com";
+  const legacy = await injectRequest(app, { method: "POST", path: "/auth/register",
+    json: { whatsapp: legacyAddress, senha: password, nome_time: "Time antigo" } });
+  assert.equal(legacy.status, 200, legacy.text);
+  assert.equal((await enter(legacyAddress, "senha-errada")).status, 401);
+  assert.equal(jwt.decode((await enter(legacyAddress, password)).json.token).whatsapp, jwt.decode(legacy.json.token).whatsapp);
+
+  const visitor = await open(browserKey());
+  const saved = await enter("visitante-fixture@yahoo.com", password, visitor.json.token);
+  assert.equal(saved.json.auth_result, "saved");
+  const account = await injectRequest(app, { path: "/me", headers: bearer(saved.json.token) });
+  assert.equal(account.json.tester_image_bonus.remaining, 3);
 });
 
 test("a new verified Google identity can save the visitor allowance and sign in again", async () => {

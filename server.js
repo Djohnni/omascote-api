@@ -20,7 +20,7 @@ const resultScenarioRegistry = require("./src/orders/result-scenario-registry");
 const uploadContentHash = require("./src/orders/upload-content-hash");
 const billingService = require("./src/billing/billing.service");
 const { createTesterBonusStore, TESTER_BONUS_ELIGIBLE_PRODUCTS } = require("./src/tester-bonus/tester-bonus.store");
-const { createTesterBonusRouter, resolveTesterBonusLogin, findCustomerByEmail } = require("./src/tester-bonus/tester-bonus.routes");
+const { createTesterBonusRouter, resolveTesterBonusLogin, findCustomerByEmail, normalizeEmail } = require("./src/tester-bonus/tester-bonus.routes");
 const { createWeeklyPlansRepository } = require("./src/plans/weekly-plans.repository");
 const {
   WeeklyPlanError,
@@ -9544,17 +9544,48 @@ app.post("/auth/auto-register", async (req, res) => {
   }
 });
 
-async function registerPasswordAccount(body, res) {
-  const whatsapp = normalizarLoginId(body.whatsapp);
+const PASSWORD_EMAIL_KEY_PATTERN = /^email_[0-9a-f]{64}$/;
+
+function passwordEmailKey(email) {
+  return "email_" + crypto.createHash("sha256").update(email).digest("hex");
+}
+
+function passwordLoginIdentity(identifier, clientes) {
+  if (!identifier.includes("@")) {
+    return { key: resolveTesterBonusLogin(identifier, clientes, normalizarLoginId), email: "" };
+  }
+  const email = normalizeEmail(identifier);
+  if (!email) return { invalidEmail: true };
+  const emailKey = passwordEmailKey(email);
+  if (clientes[emailKey]?.email_login === email) return { key: emailKey, email };
+
+  try {
+    const match = findCustomerByEmail(email, clientes);
+    if (match) return { key: match.customerKey, email };
+  } catch (error) {
+    if (error.code !== "EMAIL_ACCOUNT_AMBIGUOUS") throw error;
+    return { ambiguous: true };
+  }
+
+  // Older password forms stored the normalized address as the username.
+  // This fallback still requires its password and never links the address.
+  const legacyKey = normalizarLoginId(email);
+  const legacy = Object.hasOwn(clientes, legacyKey) ? clientes[legacyKey] : null;
+  if (legacy?.senha_hash && !legacy.email && !legacy.email_login) return { key: legacyKey, email };
+  return { key: null, email };
+}
+
+async function registerPasswordAccount(body, res, emailLogin = "") {
+  const whatsapp = emailLogin ? passwordEmailKey(emailLogin) : normalizarLoginId(body.whatsapp);
   const senha = body.senha || "";
-  const nome_time = String(body.nome_time || whatsapp || "").trim();
+  const nome_time = String(body.nome_time || emailLogin || whatsapp || "").trim();
 
   if (!whatsapp || !senha) {
     return res.status(400).json({ ok: false, error: "login e senha obrigatórios" });
   }
 
-  if (whatsapp.length < 3) {
-    return res.status(400).json({ ok: false, error: "Login muito curto" });
+  if (whatsapp.length < 3 || (!emailLogin && PASSWORD_EMAIL_KEY_PATTERN.test(whatsapp))) {
+    return res.status(400).json({ ok: false, error: "Escolha um nome de usuário válido." });
   }
 
   const clientes = readClientes();
@@ -9571,6 +9602,8 @@ async function registerPasswordAccount(body, res) {
   const novo = {
     nome_time,
     senha_hash,
+    // An address used as a password username is not a verified contact.
+    ...(emailLogin ? { email_login: emailLogin } : {}),
     plano: 0,
     saldo_mensal: 0,
     saldo_extra: 0,
@@ -9611,14 +9644,14 @@ function isProvisionalAccount(customer) {
   return customer?.ativo === true && customer.cadastro_automatico === true && customer.conta_finalizada !== true;
 }
 
-async function finalizePasswordAccount(req, res, input = req.body || {}) {
+async function finalizePasswordAccount(req, res, input = req.body || {}, emailLogin = "") {
   try {
     const loginAtual = req.user.whatsapp;
-    const novoLogin = normalizarLoginId(input.login);
+    const novoLogin = emailLogin ? passwordEmailKey(emailLogin) : normalizarLoginId(input.login);
     const senha = String(input.senha || "");
 
-    if (!novoLogin || novoLogin.length < 3) {
-      return res.status(400).json({ ok:false, error:"Login muito curto" });
+    if (!novoLogin || novoLogin.length < 3 || (!emailLogin && PASSWORD_EMAIL_KEY_PATTERN.test(novoLogin))) {
+      return res.status(400).json({ ok:false, error:"Escolha um nome de usuário válido." });
     }
 
     if (!senha || senha.length < 3) {
@@ -9643,10 +9676,11 @@ async function finalizePasswordAccount(req, res, input = req.body || {}) {
       });
     }
 
-    clienteAtual.nome_time = String(input.nome_time || novoLogin).trim() || novoLogin;
+    clienteAtual.nome_time = String(input.nome_time || emailLogin || novoLogin).trim() || novoLogin;
     clienteAtual.senha_hash = bcrypt.hashSync(senha, 8);
     clienteAtual.conta_finalizada = true;
     clienteAtual.finalizado_em = new Date().toISOString();
+    if (emailLogin) clienteAtual.email_login = emailLogin;
 
     if (novoLogin !== loginAtual) {
       clientes[novoLogin] = clienteAtual;
@@ -9692,15 +9726,17 @@ app.post("/auth/finalizar-conta-auto", auth, (req, res) => finalizePasswordAccou
 
 app.post("/auth/login", async (req, res) => {
   const body = req.body || {};
-  const senha = body.senha || "";
+  const identifier = String(body.whatsapp || "").trim();
+  const senha = typeof body.senha === "string" ? body.senha : "";
 
-  if (!normalizarLoginId(body.whatsapp) || !senha) {
+  if (!identifier || !senha) {
     return res.status(400).json({ ok: false, error: "login e senha obrigatórios" });
   }
 
   const clientes = readClientes();
-  const whatsapp = resolveTesterBonusLogin(body.whatsapp, clientes, normalizarLoginId);
-  return loginWithPassword(res, clientes, whatsapp, senha);
+  const identity = passwordLoginIdentity(identifier, clientes);
+  if (identity.ambiguous) return res.status(409).json({ ok: false, error: "Este e-mail está associado a mais de uma conta. Entre com seu usuário ou WhatsApp." });
+  return loginWithPassword(res, clientes, identity.key, senha);
 });
 
 async function loginWithPassword(res, clientes, whatsapp, senha) {
@@ -9751,22 +9787,24 @@ app.post("/auth/entrar", authOpcional, safeAsyncRoute(async (req, res) => {
   const senha = typeof req.body?.senha === "string" ? req.body.senha : "";
   const nome_time = typeof req.body?.nome_time === "string" ? req.body.nome_time.trim().slice(0, 120) : "";
   if (!identifier || identifier.length > 254 || !senha || senha.length > 1024) {
-    return res.status(400).json({ ok: false, error: "Informe seu usuário ou WhatsApp e a senha." });
+    return res.status(400).json({ ok: false, error: "Informe seu e-mail, usuário ou WhatsApp e a senha." });
   }
 
   const clientes = readClientes();
-  const existing = resolveTesterBonusLogin(identifier, clientes, normalizarLoginId);
-  if (existing) return loginWithPassword(res, clientes, existing, senha);
-  if (identifier.includes("@")) {
-    return res.status(400).json({ ok: false,
-      error: "Para criar a conta, use o Google ou informe um nome de usuário ou WhatsApp." });
+  const identity = passwordLoginIdentity(identifier, clientes);
+  if (identity.invalidEmail) return res.status(400).json({ ok: false, error: "Confira se o e-mail está completo." });
+  if (identity.ambiguous) return res.status(409).json({ ok: false, error: "Este e-mail está associado a mais de uma conta. Entre com seu usuário ou WhatsApp." });
+  if (identity.key) return loginWithPassword(res, clientes, identity.key, senha);
+  const login = identity.email || normalizarLoginId(identifier);
+  if (!identity.email && (login.length < 3 || login.length > 80)) {
+    return res.status(400).json({ ok: false, error: "Escolha um usuário com 3 a 80 caracteres." });
   }
-  const login = normalizarLoginId(identifier);
-  if (login.length < 3 || login.length > 80 || senha.length < 3 || Buffer.byteLength(senha, "utf8") > 72) {
-    return res.status(400).json({ ok: false, error: "Escolha um usuário e uma senha com pelo menos 3 caracteres. A senha pode ter até 72 bytes." });
+  if (senha.length < 3 || Buffer.byteLength(senha, "utf8") > 72) {
+    return res.status(400).json({ ok: false, error: "Escolha uma senha de pelo menos 3 caracteres e até 72 bytes." });
   }
-  if (isProvisionalAccount(clientes[req.user?.whatsapp])) return finalizePasswordAccount(req, res, { login, senha, nome_time });
-  return registerPasswordAccount({ whatsapp: login, senha, nome_time }, res);
+  const nome = identity.email && (!nome_time || normalizeEmail(nome_time) === identity.email) ? "Meu time" : nome_time;
+  if (isProvisionalAccount(clientes[req.user?.whatsapp])) return finalizePasswordAccount(req, res, { login, senha, nome_time: nome }, identity.email);
+  return registerPasswordAccount({ whatsapp: login, senha, nome_time: nome }, res, identity.email);
 }));
 
 app.use(createTesterBonusRouter({
