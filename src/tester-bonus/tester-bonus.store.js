@@ -58,6 +58,10 @@ function validDate(value) {
 const MAX_LEDGER_BYTES = 16 * 1024 * 1024;
 const GMAIL_CAMPAIGN_ID = "gmail-welcome";
 const GMAIL_BONUS_LIMIT = 2;
+const VISITOR_CAMPAIGN_ID = "chat-visitor";
+const VISITOR_BONUS_LIMIT = 3;
+const VISITOR_PER_IP_MINUTE = 18;
+const brazilDay = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo", dateStyle: "short" });
 
 function validateState(state) {
   if (!isObject(state) || state.version !== 1 || !isObject(state.grants) || !isObject(state.usages)) {
@@ -70,7 +74,9 @@ function validateState(state) {
     if (!isObject(grant) || typeof grant.customerKey !== "string" ||
         key !== customerHash(grant.customerKey) || typeof grant.id !== "string" ||
         !grant.id || (grant.limit !== TESTER_BONUS_LIMIT &&
-          !(grant.limit === GMAIL_BONUS_LIMIT && grant.campaignId === GMAIL_CAMPAIGN_ID)) ||
+          !(grant.limit === GMAIL_BONUS_LIMIT && grant.campaignId === GMAIL_CAMPAIGN_ID) &&
+          !(grant.limit === VISITOR_BONUS_LIMIT && grant.campaignId === VISITOR_CAMPAIGN_ID)) ||
+        (grant.ipHash !== undefined && !/^[0-9a-f]{64}$/.test(grant.ipHash)) ||
         ![undefined, 0, 1].includes(grant.legacyCrestUsed) || grant.active !== true ||
         typeof grant.campaignId !== "string" || !grant.campaignId ||
         typeof grant.actor !== "string" || !grant.actor || !validDate(grant.grantedAt)) {
@@ -112,12 +118,17 @@ function validateState(state) {
 function createTesterBonusStore(options = {}) {
   if (!options.dataDir) throw new TesterBonusStoreError("TESTER_BONUS_DATA_DIR_REQUIRED", 400);
   const dataDir = path.resolve(String(options.dataDir));
-  const filePath = path.join(dataDir, "tester-bonus.json");
+  const isVisitorStore = options.visitorDailyLimit !== undefined;
+  const visitorDailyLimit = options.visitorDailyLimit;
+  if (isVisitorStore && (!Number.isSafeInteger(visitorDailyLimit) || visitorDailyLimit < 0)) {
+    throw new TesterBonusStoreError("TESTER_BONUS_INVALID_DAILY_LIMIT", 400);
+  }
+  const filePath = path.join(dataDir, isVisitorStore ? "visitor-image-bonus.json" : "tester-bonus.json");
   const lockPath = `${filePath}.lock`;
   const recoveryPath = `${lockPath}.recovery`;
   const lockTimeoutMs = Number.isFinite(options.lockTimeoutMs) ? Math.max(50, options.lockTimeoutMs) : 5000;
   const retryDelayMs = Number.isFinite(options.retryDelayMs) ? Math.max(5, options.retryDelayMs) : 20;
-  const timestamp = () => new Date().toISOString();
+  const timestamp = options.timestamp || (() => new Date().toISOString());
 
   function unavailable(error, code = "TESTER_BONUS_STORAGE_UNAVAILABLE") {
     return error instanceof TesterBonusStoreError ? error : new TesterBonusStoreError(code, 503, error);
@@ -257,6 +268,38 @@ function createTesterBonusStore(options = {}) {
     return grantAllowance(customerKey, "google-login", GMAIL_CAMPAIGN_ID, GMAIL_BONUS_LIMIT, redeemedCrest ? 1 : 0);
   }
 
+  function dailyLimitReached(state, now) {
+    if (!isVisitorStore) return false;
+    const day = brazilDay.format(new Date(now));
+    // Count reservations even after a failed generation returns the visitor's
+    // personal credit. Provider work may already have incurred a cost.
+    let count = 0;
+    for (const usage of Object.values(state.usages)) {
+      if (brazilDay.format(new Date(usage.reservedAt)) === day && ++count >= visitorDailyLimit) return true;
+    }
+    return visitorDailyLimit === 0;
+  }
+
+  async function grantVisitor(customerKey, ipHash) {
+    if (!isVisitorStore) throw new TesterBonusStoreError("TESTER_BONUS_NOT_VISITOR_STORE", 400);
+    const customer = requiredString(customerKey, "customer", 300);
+    return mutate(state => {
+      const key = customerHash(customer);
+      const existing = state.grants[key];
+      if (existing) return { changed: false, value: { granted: true, summary: summaryOf(state, customer) } };
+      const now = timestamp();
+      if (dailyLimitReached(state, now)) return { changed: false, value: { granted: false, reason: "daily_limit" } };
+      const minuteAgo = Date.parse(now) - 60000;
+      if (ipHash && Object.values(state.grants).filter(grant =>
+        grant.ipHash === ipHash && Date.parse(grant.grantedAt) > minuteAgo).length >= VISITOR_PER_IP_MINUTE) {
+        return { changed: false, value: { granted: false, reason: "rate_limit" } };
+      }
+      state.grants[key] = { id: crypto.randomUUID(), customerKey: customer, campaignId: VISITOR_CAMPAIGN_ID,
+        limit: VISITOR_BONUS_LIMIT, active: true, actor: "chat-visitor", grantedAt: now, ...(ipHash ? { ipHash } : {}) };
+      return { changed: true, value: { granted: true, summary: summaryOf(state, customer) } };
+    });
+  }
+
   async function grantAllowance(customerKey, actor, campaignId, limit, legacyCrestUsed) {
     const customer = requiredString(customerKey, "customer", 300);
     const approvedBy = requiredString(actor, "actor", 300);
@@ -299,7 +342,9 @@ function createTesterBonusStore(options = {}) {
       if (isVideo !== false) return { changed: false, value: { used: false, reason: "video_not_eligible" } };
       if (hasPaidAddon !== false) return { changed: false, value: { used: false, reason: "addon_not_eligible" } };
       if (summaryOf(state, customer).remaining <= 0) return { changed: false, value: { used: false, reason: "exhausted" } };
-      const usage = { id: crypto.randomUUID(), grantId: grant.id, customerKey: customer, orderId: order, requestId: request, payloadHash: hash, category: product, isVideo: false, hasPaidAddon: false, state: "reserved", reservedAt: timestamp() };
+      const now = timestamp();
+      if (dailyLimitReached(state, now)) return { changed: false, value: { used: false, reason: "daily_limit" } };
+      const usage = { id: crypto.randomUUID(), grantId: grant.id, customerKey: customer, orderId: order, requestId: request, payloadHash: hash, category: product, isVideo: false, hasPaidAddon: false, state: "reserved", reservedAt: now };
       state.usages[usage.id] = usage;
       return { changed: true, value: { used: true, usageId: usage.id, orderId: order, replayed: false, state: usage.state, summary: summaryOf(state, customer) } };
     });
@@ -349,7 +394,7 @@ function createTesterBonusStore(options = {}) {
   // The original orderId is returned and must be used when recreating a draft.
   // A trusted reconciler may release only after proving the order cannot still
   // be committed/processing; a missing file alone is not sufficient evidence.
-  return Object.freeze({ filePath, getSummary, summary: getSummary, hasGrant, grant, grantGmailWelcome, reserve, authorize, consume, release });
+  return Object.freeze({ filePath, getSummary, summary: getSummary, hasGrant, grant, grantGmailWelcome, grantVisitor, reserve, authorize, consume, release });
 }
 
 module.exports = { createTesterBonusStore, TesterBonusStoreError, TESTER_BONUS_LIMIT, TESTER_BONUS_ELIGIBLE_PRODUCTS, DEFAULT_CAMPAIGN_ID };

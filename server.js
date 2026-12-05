@@ -162,7 +162,22 @@ const playerCrestQueue = playerCrest.createQueue({
     ? { ok: false, waiting: true } : verificarAutorizacaoPedidoPlano(base, order),
   onFailure: registrarFalhaImagemJogador
 });
-const testerBonusStore = createTesterBonusStore({ dataDir: DATA_DIR });
+const regularImageBonusStore = createTesterBonusStore({ dataDir: DATA_DIR });
+const visitorImageBonusStore = createTesterBonusStore({
+  dataDir: DATA_DIR,
+  visitorDailyLimit: Number(process.env.VISITOR_IMAGE_BONUS_DAILY_LIMIT ?? 500)
+});
+function imageBonusStore(customerKey) {
+  return /^visitante_[0-9a-f]{40}$/.test(customerKey) ? visitorImageBonusStore : regularImageBonusStore;
+}
+const testerBonusStore = {
+  ...regularImageBonusStore,
+  getSummary: customerKey => imageBonusStore(customerKey).getSummary(customerKey),
+  reserve: input => imageBonusStore(input.customerKey).reserve(input),
+  authorize: input => imageBonusStore(input.customerKey).authorize(input),
+  consume: input => imageBonusStore(input.customerKey).consume(input),
+  release: input => imageBonusStore(input.customerKey).release(input)
+};
 const CLIENTES_FILE = path.join(DATA_DIR, "clientes.json");
 const AVALIACOES_ARTES_FILE = path.join(DATA_DIR, "avaliacoes_artes.json");
 const ATENDIMENTO_AUDIT_FILE = path.join(DATA_DIR, "atendimento_chat_auditoria.json");
@@ -2690,18 +2705,18 @@ function registrarUsoCupomPedido(pedido, whatsapp, options = {}) {
 }
 
 function testerBonusCustomerKey(cliente, fallback = "") {
-  return String(cliente?.tester_bonus_customer_key || fallback || "").trim();
+  return String(cliente?.tester_bonus_customer_key || cliente?.visitor_bonus_customer_key || fallback || "").trim();
 }
 
 function testerBonusSummary(cliente, fallback = "") {
   try {
     const summary = testerBonusStore.getSummary(testerBonusCustomerKey(cliente, fallback));
-    if ((cliente?.tester_bonus_customer_key || cliente?.gmail_image_bonus_grant_id) && !summary.granted) {
+    if ((cliente?.tester_bonus_customer_key || cliente?.gmail_image_bonus_grant_id || cliente?.visitor_bonus_customer_key) && !summary.granted) {
       throw Object.assign(new Error("TESTER_BONUS_GRANT_MISSING"), { code: "TESTER_BONUS_GRANT_MISSING", status: 503 });
     }
     return summary;
   } catch (error) {
-    if (cliente?.tester_bonus_customer_key || cliente?.gmail_image_bonus_grant_id) throw error;
+    if (cliente?.tester_bonus_customer_key || cliente?.gmail_image_bonus_grant_id || cliente?.visitor_bonus_customer_key) throw error;
     // A campaign storage outage must not change ordinary customers' paid flow.
     return { granted: false, active: false, limit: 0, remaining: 0, available: 0, used: 0, reserved: 0, consumed: 0 };
   }
@@ -2732,6 +2747,16 @@ function testerBonusErrorResponse(res, error) {
     error: conflict ? "Este pedido nao pode reutilizar esta reserva de imagens." :
       "Nao foi possivel validar suas imagens de teste. Tente novamente. Nenhum pagamento foi iniciado.",
     retryable: !conflict
+  });
+}
+
+function visitorArtLimitResponse(res, reason) {
+  const daily = reason === "daily_limit";
+  return res.status(429).json({
+    ok: false,
+    code: daily ? "VISITOR_ART_DAILY_LIMIT" : "VISITOR_ART_RATE_LIMIT",
+    error: daily ? "O limite de artes grátis de hoje acabou. Suas artes restantes voltam a ficar disponíveis amanhã." :
+      "Aguarde um minuto e tente novamente para liberar suas artes grátis."
   });
 }
 
@@ -9366,7 +9391,8 @@ app.post("/auth/google", async (req, res) => {
     }
 
     if (c.ativo !== true) return res.status(403).json({ ok: false, error: "Conta inativa." });
-    if ((google.email_verified === true || google.email_verified === "true") &&
+    if (req.body?.visitor_checkout !== true &&
+        (google.email_verified === true || google.email_verified === "true") &&
         /^[^@\s]+@gmail\.com$/i.test(emailGoogle) && !c.tester_bonus_customer_key) {
       try {
         const summary = testerBonusStore.getSummary(chaveCliente);
@@ -9404,6 +9430,44 @@ app.post("/auth/google", async (req, res) => {
     });
   }
 });
+
+app.post("/auth/visitor-art-bonus", authOpcional, safeAsyncRoute(async (req, res) => {
+  res.set("Cache-Control", "private, no-store");
+  const secret = req.body?.browser_key;
+  if (typeof secret !== "string" || !/^[0-9a-f]{64}$/.test(secret)) {
+    return res.status(400).json({ ok: false, error: "Não foi possível identificar o navegador." });
+  }
+  const hash = (scope, value) => crypto.createHmac("sha256", JWT_SECRET).update(scope + ":" + value).digest("hex");
+  const login = "visitante_" + hash("chat-visitor", secret).slice(0, 40);
+  if (req.user?.whatsapp && req.user.whatsapp !== login) {
+    return res.status(409).json({ ok: false, error: "As artes de visitante ficam no acesso usado para resgatá-las." });
+  }
+  const ip = getPreviewLimiterIp(req);
+  const grant = await visitorImageBonusStore.grantVisitor(login, ip ? hash("chat-visitor-ip", ip) : "");
+  if (!grant.granted) return visitorArtLimitResponse(res, grant.reason);
+
+  const clientes = readClientes();
+  let cliente = clientes[login];
+  if (!cliente && Object.values(clientes).some(item => item.visitor_bonus_customer_key === login)) {
+    return res.status(409).json({ ok: false, error: "As artes deste navegador já estão vinculadas. Entre na conta que você salvou." });
+  }
+  if (cliente && (cliente.ativo !== true || cliente.conta_finalizada === true || cliente.visitor_bonus_customer_key !== login)) {
+    return res.status(403).json({ ok: false, error: "Entre na conta vinculada para acessar suas artes." });
+  }
+  if (!cliente) {
+    cliente = { nome_time: "Meu time", senha_hash: "", login_tipo: "automatico", cadastro_automatico: true,
+      conta_finalizada: false, visitor_bonus_customer_key: login, plano: 0, saldo_mensal: 0, saldo_extra: 0,
+      usados_no_ciclo: 0, ciclo_mes: nowYYYYMM(), ativo: true, criado_em: new Date().toISOString() };
+    clientes[login] = cliente;
+    writeClientes(clientes);
+  }
+  return res.json({
+    ok: true, token: jwt.sign({ whatsapp: login }, JWT_SECRET, { expiresIn: "7d" }),
+    nome_time: cliente.nome_time, plano: cliente.plano, usados_no_ciclo: cliente.usados_no_ciclo,
+    tester_image_bonus: grant.summary, conta_auto_pendente: true,
+    ...billingService.getBalanceFields(cliente)
+  });
+}));
 
 // Login automático invisível
 app.post("/auth/auto-register", async (req, res) => {
@@ -13769,7 +13833,7 @@ function criarPedidoHandlerAsync(categoria) {
       return res.status(403).json({ ok: false, error: "Mensalidade inativa" });
     }
     // Validate campaign state before any balance debit, including paid video.
-    if (c.tester_bonus_customer_key || c.gmail_image_bonus_grant_id) {
+    if (c.tester_bonus_customer_key || c.gmail_image_bonus_grant_id || c.visitor_bonus_customer_key) {
       try { testerBonusSummary(c, whatsapp); }
       catch (error) { limparUploadsTemporarios(req.files); return testerBonusErrorResponse(res, error); }
     }
@@ -14100,6 +14164,10 @@ function criarPedidoHandlerAsync(categoria) {
           limparUploadsTemporarios(req.files);
           return res.status(409).json({ ok: false, code: "TESTER_BONUS_RELEASED",
             error: "Esta tentativa foi devolvida. Envie um novo pedido para usar sua cota." });
+        }
+        if (testerBonusReservation.reason === "daily_limit") {
+          limparUploadsTemporarios(req.files);
+          return visitorArtLimitResponse(res, "daily_limit");
         }
       }
     } catch (error) {
