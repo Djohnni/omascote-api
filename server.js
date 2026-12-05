@@ -12472,6 +12472,26 @@ app.get("/bot/cartas-app/:id/debug-leituras", auth, (req, res) => {
   }
 });
 
+function campaignOrderLookup(){
+  const monthIndexes = new Map();
+  const listDirectories = async dir => (await fs.promises.readdir(dir,{withFileTypes:true}).catch(() => []))
+    .filter(entry => entry.isDirectory());
+  return async orderId => {
+    const date = /^(\d{4})(\d{2})\d{2}_/.exec(orderId);
+    if(!date) return getPedidoBaseGlobal(orderId);
+    const month = date[1] + "-" + date[2];
+    if(!monthIndexes.has(month)){
+      const index = new Map();
+      for(const customer of await listDirectories(PEDIDOS_DIR)){
+        const folder = path.join(PEDIDOS_DIR,customer.name,month);
+        for(const order of await listDirectories(folder)) index.set(order.name,path.join(folder,order.name));
+      }
+      monthIndexes.set(month,index);
+    }
+    return monthIndexes.get(month).get(orderId) || null;
+  };
+}
+
 app.get("/admin/campaign-analytics", auth, async (req,res) => {
   const account = isBotAdmin(req) ? readClientes()[req.user?.whatsapp] : null;
   if (!account || account.ativo === false) {
@@ -12479,6 +12499,7 @@ app.get("/admin/campaign-analytics", auth, async (req,res) => {
   }
   res.setHeader("Cache-Control","no-store");
   try {
+    const findOrder = campaignOrderLookup();
     const report = await campaignReport(async day => {
       try {
         const contents = await fs.promises.readFile(path.join(ANALYTICS_DIR, day + ".json"),"utf8");
@@ -12489,12 +12510,20 @@ app.get("/admin/campaign-analytics", auth, async (req,res) => {
         throw error;
       }
     },req.query,Date.now(),async orderId => {
-      const base = getPedidoBaseGlobal(orderId);
+      const base = await findOrder(orderId);
       if (!base) return null;
       try {
         const saved = JSON.parse(await fs.promises.readFile(path.join(base,"pedido.json"),"utf8"));
-        if (adminOrderPayment(saved).rotulo !== "Pago · Pix") return null;
-        return Date.parse(saved.pagamento_confirmado_em || "");
+        const pixAt = adminOrderPayment(saved).rotulo === "Pago · Pix"
+          ? Date.parse(saved.pagamento_confirmado_em || "") : null;
+        if (saved.pagamento_pendente === true) return {pixAt};
+        const files = ["resultado_final.png"];
+        if (pedidoPodeAcessarVideo("",saved)) files.push("resultado_video.mp4");
+        const timestamps = await Promise.all(files.map(async file => {
+          const stat = await fs.promises.stat(path.join(base,file)).catch(() => null);
+          return stat?.isFile() && stat.size > 0 ? stat.mtimeMs : NaN;
+        }));
+        return {pixAt,readyAt:Math.max(...timestamps)};
       } catch {
         return null;
       }
