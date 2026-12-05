@@ -27,10 +27,16 @@ test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 const pixel = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z8HkAAAAASUVORK5CYII=", "base64");
 const browserKey = () => randomBytes(32).toString("hex");
 const bearer = token => token ? { Authorization: "Bearer " + token } : {};
+const testAddresses = new Map();
 
-function open(key, token) {
+function addressFor(key) {
+  if (!testAddresses.has(key)) testAddresses.set(key, "198.18.0." + (testAddresses.size + 1));
+  return testAddresses.get(key);
+}
+
+function open(key, token, remoteAddress = addressFor(key)) {
   return injectRequest(app, { method: "POST", path: "/auth/visitor-art-bonus",
-    json: { browser_key: key }, headers: bearer(token) });
+    json: { browser_key: key }, headers: bearer(token), remoteAddress });
 }
 
 function enter(whatsapp, senha, token, nome_time = "Nome de teste") {
@@ -38,9 +44,14 @@ function enter(whatsapp, senha, token, nome_time = "Nome de teste") {
     json: { whatsapp, senha, nome_time } });
 }
 
-function claim(key, token) {
+function claim(key, token, remoteAddress = addressFor(key)) {
   return injectRequest(app, { method: "POST", path: "/auth/visitor-art-bonus/claim",
-    json: { browser_key: key }, headers: bearer(token) });
+    json: { browser_key: key }, headers: bearer(token), remoteAddress });
+}
+
+function availability(key, remoteAddress = addressFor(key)) {
+  return injectRequest(app, { method: "POST", path: "/auth/visitor-art-bonus/status",
+    json: { browser_key: key }, remoteAddress });
 }
 
 test("Entrar creates an account or signs into the existing account after verifying the password", async () => {
@@ -123,14 +134,40 @@ test("a new verified Google identity can save the visitor allowance and sign in 
   }
 });
 
-function submit(token, id, mode = "image") {
+function submit(token, id, mode = "image", requireBonus = true) {
   return injectRequest(app, { method: "POST", path: "/pedidos", headers: bearer(token), multipart: {
     fields: { flyer_tipo: "escudo3d", rodada: "Escudo 3D", data: "Escudo 3D", client_request_id: id,
       fields_json: JSON.stringify({ delivery_mode: mode, sport: "Futebol" }),
-      delivery_mode: mode, image_bonus_required: "1" },
+      delivery_mode: mode, ...(requireBonus ? { image_bonus_required: "1" } : {}) },
     files: [{ field: "escudo1", filename: "escudo.png", contentType: "image/png", data: pixel }]
   } });
 }
+
+test("one IP gets one package across browsers and accounts, and the blocked visitor can pay", async () => {
+  const sharedIp = "198.19.0.10";
+  const keys = [browserKey(), browserKey()];
+  assert.equal((await availability(keys[0], sharedIp)).json.available, true);
+  assert.equal((await availability(keys[1], sharedIp)).json.available, true);
+  const attempts = await Promise.all(keys.map(key => open(key, null, sharedIp)));
+  assert.deepEqual(attempts.map(value => value.status).sort(), [200, 409]);
+  const winner = attempts.findIndex(value => value.status === 200);
+  const other = keys[1 - winner];
+  assert.equal(attempts[winner].json.tester_image_bonus.remaining, 3);
+  assert.equal(attempts[1 - winner].json.code, "VISITOR_IP_CLAIMED");
+  assert.equal((await availability(keys[winner], sharedIp)).json.available, true);
+  assert.deepEqual((await availability(other, sharedIp)).json, { ok: true, available: false, reason: "ip_claimed" });
+
+  const signedIn = await enter("compartilha-ip@yahoo.com", "senha-de-teste");
+  assert.equal((await claim(other, signedIn.json.token, sharedIp)).json.code, "VISITOR_IP_CLAIMED");
+  const automatic = await injectRequest(app, { method: "POST", path: "/auth/auto-register",
+    json: { nome_time: "Pedido pago", produto: "escudo3d" }, remoteAddress: sharedIp });
+  const paid = await submit(automatic.json.token, "same-ip-paying", "image", false);
+  assert.equal(paid.status, 200, paid.text);
+  assert.equal(paid.json.pagamento_pendente, true);
+  assert.equal(paid.json.coberto_pelo_bonus_testador, false);
+  const distinct = await open(other, null, "198.19.0.11");
+  assert.equal(distinct.status, 200, distinct.text);
+});
 
 test("an account that signs in first gets its three browser images once", async () => {
   const first = await enter("sign-in-first@yahoo.com", "senha-fixture");
@@ -210,7 +247,7 @@ test("midnight in São Paulo resets the daily cap; a released reservation still 
   try {
     let time = "2026-12-06T02:59:59.000Z";
     const store = createTesterBonusStore({ dataDir: storeDir, visitorDailyLimit: 1, timestamp: () => time });
-    await store.grantVisitor("a-browser");
+    await store.grantVisitor("a-browser", "a".repeat(64));
     const input = { customerKey: "a-browser", orderId: "order-1", requestId: "request-1",
       category: "escudo3d", payloadHash: "a".repeat(64), isVideo: false };
     const first = await store.reserve(input);

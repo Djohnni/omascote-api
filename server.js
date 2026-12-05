@@ -2751,12 +2751,18 @@ function testerBonusErrorResponse(res, error) {
 }
 
 function visitorArtLimitResponse(res, reason) {
-  const daily = reason === "daily_limit";
+  if (reason === "ip_claimed") {
+    return res.status(409).json({ ok: false, code: "VISITOR_IP_CLAIMED",
+      error: "Esta conexão já recebeu as 3 artes grátis. Confira o preço para continuar com o pedido." });
+  }
+  if (reason === "ip_unavailable") {
+    return res.status(503).json({ ok: false, code: "VISITOR_IP_UNAVAILABLE",
+      error: "Não foi possível conferir a conexão para liberar o bônus. Você pode criar pelo preço normal." });
+  }
   return res.status(429).json({
     ok: false,
-    code: daily ? "VISITOR_ART_DAILY_LIMIT" : "VISITOR_ART_RATE_LIMIT",
-    error: daily ? "O limite de artes grátis de hoje acabou. Suas artes restantes voltam a ficar disponíveis amanhã." :
-      "Aguarde um minuto e tente novamente para liberar suas artes grátis."
+    code: "VISITOR_ART_DAILY_LIMIT",
+    error: "O limite de artes grátis de hoje acabou. Suas artes restantes voltam a ficar disponíveis amanhã."
   });
 }
 
@@ -9449,7 +9455,8 @@ function visitorBrowserIdentity(req) {
   if (typeof secret !== "string" || !/^[0-9a-f]{64}$/.test(secret)) return null;
   const hash = (scope, value) => crypto.createHmac("sha256", JWT_SECRET).update(scope + ":" + value).digest("hex");
   const ip = getPreviewLimiterIp(req);
-  return { login: "visitante_" + hash("chat-visitor", secret).slice(0, 40), ipHash: ip ? hash("chat-visitor-ip", ip) : "" };
+  return { login: "visitante_" + hash("chat-visitor", secret).slice(0, 40),
+    ipHash: ip && ip !== "unknown" ? hash("chat-visitor-ip", ip) : "" };
 }
 
 function visitorBrowserAlreadyClaimed(res) {
@@ -9461,6 +9468,20 @@ function visitorPermanentOwner(clientes, browserLogin) {
   return Object.entries(clientes).find(([, account]) =>
     account?.visitor_bonus_customer_key === browserLogin && !isProvisionalAccount(account))?.[0];
 }
+
+app.post("/auth/visitor-art-bonus/status", (req, res) => {
+  res.set("Cache-Control", "private, no-store");
+  const browser = visitorBrowserIdentity(req);
+  if (!browser) return res.status(400).json({ ok: false, error: "Não foi possível identificar o navegador." });
+  try {
+    const availability = visitorPermanentOwner(readClientes(), browser.login)
+      ? { available: false, reason: "browser_claimed" }
+      : visitorImageBonusStore.visitorAvailability(browser.login, browser.ipHash);
+    return res.json({ ok: true, ...availability });
+  } catch (error) {
+    return testerBonusErrorResponse(res, error);
+  }
+});
 
 app.post("/auth/visitor-art-bonus", authOpcional, safeAsyncRoute(async (req, res) => {
   res.set("Cache-Control", "private, no-store");
