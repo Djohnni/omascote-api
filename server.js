@@ -13342,6 +13342,25 @@ app.post("/admin/creditos-artes/conceder", (req, res, next) => {
 }, auth, (req, res) => {
   res.set("Cache-Control", "private, no-store");
   if (!isBotAdmin(req)) return res.status(403).json({ ok: false, error: "Acesso administrativo necessário." });
+  if (req.body?.propria_conta === true) {
+    const login = req.user.whatsapp;
+    if (req.body.login !== login) return res.status(403).json({ ok: false, error: "A cortesia deve ir para a própria conta administradora." });
+    try {
+      const customers = readClientes();
+      const account = customers[login];
+      if (account?.ativo !== true || isProvisionalAccount(account)) {
+        return res.status(404).json({ ok: false, error: "Conta administradora ativa não encontrada." });
+      }
+      const owner = getWeeklyPlanCustomerKey(account) || getWeeklyPlanCustomerKey(ensurePerfilCliente(customers, login).cliente);
+      const grant = artCreditStore.grantOwnCredits({
+        owner, actor: login, requestId: req.body.request_id,
+        quantity: req.body.quantidade, videoQuantity: req.body.quantidade_video
+      });
+      return res.json({ ok: true, ...grant });
+    } catch (error) {
+      return respondArtCreditError(res, error);
+    }
+  }
   const email = normalizeEmail(req.body?.email);
   if (!email) return res.status(400).json({ ok: false, error: "Informe o e-mail da conta." });
   try {

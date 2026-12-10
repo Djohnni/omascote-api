@@ -12,6 +12,7 @@ const data = fs.mkdtempSync(path.join(os.tmpdir(), "omascote-paid-art-test-"));
 Object.assign(process.env, {
   OMASCOTE_DATA_DIR: data, NODE_ENV: "test", JWT_SECRET: "local-paid-art-credits-fixture",
   MP_ACCESS_TOKEN: "fake-mercado-pago-token", MP_WEBHOOK_SECRET: "art-pix-local-webhook-secret",
+  BOT_ADMIN_WHATSAPP: "art-credit-admin",
   RADAR_ENABLED: "false", WEEKLY_PLANS_ENABLED: "false"
 });
 delete process.env.DATABASE_URL;
@@ -168,4 +169,36 @@ test("Web Shell administrator can grant three images once to one existing accoun
   const video = await order(recipient.json.token, "courtesy-video-order", true);
   assert.equal(video.json.pagamento_pendente, true);
   assert.deepEqual(await balance(), { image:2, video:0 });
+});
+
+test("administrator courtesy credits both formats once and only to the active administrator", async () => {
+  const login = process.env.BOT_ADMIN_WHATSAPP;
+  const admin = await api("POST", "/auth/register", null, { whatsapp: login, senha: "test-senha" });
+  const other = await api("POST", "/auth/register", null, { whatsapp: "art-credit-other", senha: "test-senha" });
+  assert.equal(admin.status, 200, admin.text);
+  assert.equal(other.status, 200, other.text);
+
+  const endpoint = "/admin/creditos-artes/conceder";
+  const token = admin.json.token;
+  const payload = { propria_conta: true, login, quantidade: 100, quantidade_video: 20, request_id: crypto.randomUUID() };
+  assert.equal((await api("POST", endpoint, other.json.token, payload)).status, 403);
+  assert.equal((await api("POST", endpoint, token, { ...payload, login: "art-credit-other" })).status, 403);
+  assert.equal((await api("POST", endpoint, token, payload, { "x-forwarded-for": "198.51.100.15" })).status, 404);
+  assert.equal((await api("POST", endpoint, token, { ...payload, quantidade_video: 21 })).status, 400);
+
+  const grant = await api("POST", endpoint, token, payload);
+  assert.equal(grant.status, 200, grant.text);
+  assert.deepEqual(grant.json.before, { image: 0, video: 0 });
+  assert.deepEqual(grant.json.after, { image: 100, video: 20 });
+  assert.equal(grant.json.replayed, false);
+  assert.equal((await api("POST", endpoint, token, { ...payload, quantidade_video: 19 })).status, 409);
+
+  const video = await order(token, "admin-courtesy-video", true, true);
+  assert.equal(video.status, 200, video.text);
+  assert.equal(video.json.pagamento_pendente, false);
+  const replay = await api("POST", endpoint, token, payload);
+  assert.equal(replay.json.replayed, true);
+  assert.deepEqual(replay.json.after, { image: 100, video: 19 });
+  assert.deepEqual((await api("GET", "/me", token)).json.saldo_artes, { image: 100, video: 19 });
+  assert.deepEqual((await api("GET", "/me", other.json.token)).json.saldo_artes, { image: 0, video: 0 });
 });
