@@ -276,7 +276,7 @@ test("same browser gets three free images across concurrent starts, replays and 
   const orders = await injectRequest(app, { path: "/meus-pedidos", headers: bearer(saved.json.token) });
   assert.equal(orders.json.pedidos.some(order => order.id === result.json.pedido_id), true);
   assert.equal((await open(key)).status, 409);
-  assert.equal((await submit(saved.json.token, "visitor-fourth-image")).json.code, "IMAGE_BONUS_UNAVAILABLE");
+  assert.equal((await submit(saved.json.token, "visitor-image-after-save")).json.code, "IMAGE_BONUS_UNAVAILABLE");
 
   const secondBrowser = await open(browserKey());
   assert.equal(secondBrowser.status, 200);

@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const jwt = require("jsonwebtoken");
 const { injectRequest } = require("./test-support/inject-request");
 
 const data = fs.mkdtempSync(path.join(os.tmpdir(), "omascote-paid-art-test-"));
@@ -32,9 +33,9 @@ function api(method, path, token, json, headers = {}) {
 }
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z8HkAAAAASUVORK5CYII=", "base64");
 
-function order(token, id, video = false, required = false) {
+function order(token, id, video = false, required = false, headers = {}) {
   const delivery = video ? "image_video" : "image";
-  return injectRequest(app, { method: "POST", path: "/pedidos", headers: tokenHeaders(token),
+  return injectRequest(app, { method: "POST", path: "/pedidos", headers: { ...tokenHeaders(token), ...headers },
     multipart: { fields: { flyer_tipo: "escudo3d", rodada: "Escudo 3D", data: "Escudo 3D",
       delivery_mode: delivery, image_price_version: "gmail2", client_request_id: id,
       art_credit_checkout: "1", ...(required ? { art_credit_required: "1" } : {}),
@@ -131,6 +132,100 @@ test("Pix packages credit their exact quantities, then chat debits one unit of t
     assert.equal((await webhook("9002")).json.status, "reversed");
     await webhook("9002");
     assert.deepEqual(await balance(), { image:3, video:0 });
+  } finally { global.fetch = previousFetch; }
+});
+
+test("the installed app resumes its visitor and pays for orders and packages without registering", async () => {
+  const previousFetch = global.fetch;
+  const appHeaders = { "X-Omascote-App-Mode": "app" };
+  const key = { browser_key: crypto.randomBytes(32).toString("hex") };
+  const open = (credential, headers = appHeaders) => injectRequest(app, {
+    method: "POST", path: "/auth/visitor-art-bonus", headers: { ...tokenHeaders(credential), ...headers },
+    json: key, remoteAddress: "198.18.1.26"
+  });
+  let payment;
+  global.fetch = async (url, options = {}) => {
+    const pathname = new URL(url).pathname;
+    if (pathname === "/v1/orders" && options.method === "POST") {
+      const sent = JSON.parse(options.body);
+      const transaction = sent.transactions.payments[0];
+      assert.equal(Number(transaction.amount), 5.9);
+      return Response.json({ id: "ORD-VISITOR-APP-1", external_reference: sent.external_reference,
+        status: "action_required", total_amount: sent.total_amount, payer: sent.payer,
+        transactions: { payments: [{ ...transaction, id: "PAY-VISITOR-APP-1", status: "action_required",
+          payment_method: { ...transaction.payment_method, qr_code: "PIX-AVULSO-APP" } }] } }, { status: 201 });
+    }
+    if (pathname === "/v1/payments" && options.method === "POST") {
+      payment = { ...JSON.parse(options.body), id: "9010", currency_id: "BRL", status: "pending",
+        point_of_interaction: { transaction_data: { qr_code: "PIX-PACOTE-APP" } } };
+      return Response.json(payment);
+    }
+    if (pathname === "/v1/payments/9010") return Response.json(payment);
+    throw new Error(`Unexpected provider request: ${options.method} ${pathname}`);
+  };
+  try {
+    const web = await open(undefined, {});
+    assert.equal(web.status, 200, web.text);
+    const session = await open(web.json.token);
+    assert.equal(session.status, 200, session.text);
+    const { token } = session.json;
+    const owner = jwt.decode(token).whatsapp;
+    assert.equal(owner, jwt.decode(web.json.token).whatsapp);
+    assert.equal(session.json.tester_image_bonus.grantId, web.json.tester_image_bonus.grantId);
+
+    for (let i = 1; i <= 3; i++) {
+      const free = await order(token, "app-visitor-free-" + i, false, false, appHeaders);
+      assert.equal(free.json.coberto_pelo_bonus_testador, true, free.text);
+    }
+    assert.equal((await order(token, "visitor-app-without-header")).json.code, "VISITOR_LOGIN_REQUIRED");
+    const art = await order(token, "app-visitor-after-free", false, false, appHeaders);
+    assert.equal(art.status, 200, art.text);
+    assert.equal(art.json.valor_pendente, 5.9);
+    const pix = await api("POST", `/pedidos/${art.json.pedido_id}/gerar-pix`, token, undefined, appHeaders);
+    assert.equal(pix.status, 200, pix.text);
+    assert.equal(pix.json.pix_copia_cola, "PIX-AVULSO-APP");
+
+    const purchase = { pacote: "imagem_4", request_id: crypto.randomUUID() };
+    assert.equal((await api("POST", "/creditos-artes/pix", token, purchase)).json.code, "ART_CREDIT_ACCOUNT_REQUIRED");
+    const pack = await api("POST", "/creditos-artes/pix", token, purchase, appHeaders);
+    assert.equal(pack.status, 200, pack.text);
+    assert.equal(pack.json.pix_copia_cola, "PIX-PACOTE-APP");
+    payment.status = "approved";
+    assert.equal((await webhook(payment.id)).json.status, "credited");
+
+    const expired = jwt.sign({ whatsapp: owner, visitor_session: true, app_visitor_session: true },
+      process.env.JWT_SECRET, { expiresIn: -1 });
+    assert.equal((await api("GET", "/me", expired)).status, 401);
+    const resumed = await open(expired);
+    assert.equal(resumed.status, 200, resumed.text);
+    assert.equal(jwt.decode(resumed.json.token).whatsapp, owner);
+    const profile = await api("GET", "/me", resumed.json.token);
+    assert.equal(profile.json.tester_image_bonus.remaining, 0);
+    assert.equal(profile.json.saldo_artes.image, 4);
+    const orders = await api("GET", "/meus-pedidos", resumed.json.token);
+    assert.ok(orders.json.pedidos.some(item => item.id === art.json.pedido_id));
+
+    const other = await injectRequest(app, {
+      method:"POST", path:"/auth/visitor-art-bonus", headers:appHeaders,
+      json:{ browser_key:crypto.randomBytes(32).toString("hex") }, remoteAddress:"198.18.1.26"
+    });
+    assert.equal(other.status, 200, other.text);
+    assert.equal(other.json.tester_image_bonus.granted, false);
+    assert.equal((await api("GET", `/pedidos/${art.json.pedido_id}/info`, other.json.token)).status, 404);
+    const otherOrder = await order(other.json.token, "app-visitor-shared-ip", false, false, appHeaders);
+    assert.equal(otherOrder.json.valor_pendente, 5.9, otherOrder.text);
+
+    const saved = await api("POST", "/auth/finalizar-conta-auto", resumed.json.token,
+      { login: "app-visitor-finalized", senha: "app-visitor-password" });
+    assert.equal(saved.status, 200, saved.text);
+    assert.equal((await api("GET", "/me", resumed.json.token)).status, 401);
+    const savedOrders = await api("GET", "/meus-pedidos", saved.json.token);
+    assert.ok(savedOrders.json.pedidos.some(item => item.id === art.json.pedido_id));
+    assert.equal((await api("GET", "/me", saved.json.token)).json.saldo_artes.image, 4);
+    const afterSave = await open();
+    assert.equal(afterSave.status, 200, afterSave.text);
+    assert.notEqual(jwt.decode(afterSave.json.token).whatsapp, jwt.decode(saved.json.token).whatsapp);
+    assert.equal(afterSave.json.tester_image_bonus.granted, false);
   } finally { global.fetch = previousFetch; }
 });
 
