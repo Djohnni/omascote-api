@@ -1085,6 +1085,13 @@ function pedidoPodeAcessarVideo(reqOuUsuario, pedido = {}) {
 }
 
 const futebolOmni = require("./src/orders/futebol-omni/quote");
+const duelo = require("./src/orders/duelo");
+
+function videoDurationSeconds(pedido) {
+  const model = pedido?.video_generation?.model;
+  if (model === "duelo") return duelo.info.duration_seconds;
+  return model === "omni" ? 10 : 8;
+}
 const futebolOmniMode = String(process.env.FUTEBOL_OMNI360_MODE || "off");
 function futebolOmniEnabled(owner) {
   return futebolOmniMode === "public" || (futebolOmniMode === "pilot" && owner === true);
@@ -1093,6 +1100,9 @@ function futebolOmniEnabled(owner) {
 function getCustoPedidoComAdicionais(categoria, cliente, source = {}) {
   const videoComercial = VIDEO_PURCHASE_PRODUCTS.has(categoria) && pedidoSolicitaVideoComercial(source);
   const structured = getContratacaoStructuredFields(source);
+  if (videoComercial && categoria === "proximo_jogo" && duelo.selected(structured)) {
+    return duelo.info.cents / 100;
+  }
   if (structured.futebol_scene && pedidoSolicitaVideoComercial(source) && Number.isInteger(structured.futebol_price_cents)) {
     return structured.futebol_price_cents / 100;
   }
@@ -2916,6 +2926,15 @@ function prepararInternalVeoPedido(req, categoria, fields) {
   }
 
   const commercialVideo = deliveryMode === "image_video";
+  if (duelo.selected(structured)) {
+    const error = duelo.validate(categoria, structured, req.files || {}, fields);
+    if (error) return { ok: false, status: duelo.info.available ? 400 : 503, error };
+    if (req.body?.art_credit_required === "1") {
+      return { ok: false, status: 409, error: "O Duelo de Escudos é avulso. Confira o preço e confirme o pagamento via saldo ou Pix." };
+    }
+    structured.competition = structured.competition?.trim() || "Futebol";
+    return { ok: true, patch: {video_generation: duelo.contract()} };
+  }
   if (structured.futebol_scene) {
     if (!futebolOmniEnabled(isBotAdmin(req))) return { ok:false, status:503, error:"Galeria de futebol indisponível." };
     try {
@@ -14369,9 +14388,17 @@ function criarPedidoHandlerAsync(categoria) {
       limparUploadsTemporarios(files);
       return res.status(internalVeoOrder.status || 400).json({
         ok: false,
-        code: "INTERNAL_VEO_NOT_ALLOWED",
+        code: duelo.selected(fields.new_model?.fields) ? "DUELO_INVALIDO" : "INTERNAL_VEO_NOT_ALLOWED",
         error: internalVeoOrder.error
       });
+    }
+    const dueloOrder = internalVeoOrder.patch?.video_generation?.model === "duelo";
+    if (dueloOrder) {
+      const imageError = await duelo.validateImages(files);
+      if (imageError) {
+        limparUploadsTemporarios(files);
+        return res.status(400).json({ ok:false, code:"DUELO_IMAGEM_INVALIDA", error:imageError });
+      }
     }
 
     const imageMode = normalizarDeliveryMode(fields.new_model?.fields?.delivery_mode);
@@ -14630,7 +14657,8 @@ function criarPedidoHandlerAsync(categoria) {
     let testerBonusReservation = null;
     const testerCustomerKey = testerBonusCustomerKey(c, whatsapp);
     const bonusOptions = testerBonusRequestOptions(categoria, fields, req.body, internalVeoOrder.patch);
-    const artCheckout = req.body?.art_credit_checkout === "1" && TESTER_BONUS_ELIGIBLE_PRODUCTS.includes(categoria);
+    // Duelo é avulso. Não consumir o crédito de vídeo de preço maior, inclusive em clientes antigos.
+    const artCheckout = !dueloOrder && req.body?.art_credit_checkout === "1" && TESTER_BONUS_ELIGIBLE_PRODUCTS.includes(categoria);
     const artKind = bonusOptions.isVideo ? "video" : "image";
     try {
       if (TESTER_BONUS_ELIGIBLE_PRODUCTS.includes(categoria) &&
@@ -14676,11 +14704,12 @@ function criarPedidoHandlerAsync(categoria) {
       limparUploadsTemporarios(req.files);
       return testerBonusErrorResponse(res, error);
     }
-    if (testerBonusReservation) {
+    // A validação assíncrona de imagens também permite mudanças no saldo antes da cobrança.
+    if (testerBonusReservation || dueloOrder) {
       clientes = readClientes();
       c = clientes[whatsapp];
       if (!c || c.ativo !== true || (visitante && (!isProvisionalAccount(c) || c.visitor_order_owner))) {
-        if (testerBonusReservation.used) {
+        if (testerBonusReservation?.used) {
           try {
             await testerBonusStore.release({ customerKey: testerCustomerKey, orderId: idPlanejado,
               usageId: testerBonusReservation.usageId, reason: "customer_changed_before_draft" });
@@ -15504,7 +15533,7 @@ app.get("/catalogo/futebol-videos", (req, res) => {
   try { if (token) owner = jwt.verify(token, JWT_SECRET)?.whatsapp === BOT_ADMIN_WHATSAPP; } catch {}
   res.set("Cache-Control", "private, no-store");
   const available = futebolOmniEnabled(owner);
-  res.json({ available, pilot: available && futebolOmniMode === "pilot", catalog: available ? futebolOmni.catalog : [] });
+  res.json({ available, pilot: available && futebolOmniMode === "pilot", catalog: available ? futebolOmni.catalog : [], duelo: duelo.info });
 });
 
 app.post("/cupons/preco", (req, res) => {
@@ -15533,6 +15562,10 @@ app.post("/cupons/preco", (req, res) => {
     }
 
     const soccerFields = getContratacaoStructuredFields(body);
+    if (duelo.selected(soccerFields)) {
+      const error = duelo.checkChoice(categoria, soccerFields);
+      if (error) return res.status(duelo.info.available ? 400 : 503).json({ ok:false, error });
+    }
     if (soccerFields.futebol_scene) {
       if (!futebolOmniEnabled(Boolean(whatsapp) && whatsapp === BOT_ADMIN_WHATSAPP))
         return res.status(503).json({ok:false, error:"Galeria de futebol indisponível."});
@@ -16441,7 +16474,7 @@ app.post("/pedidos/:id/download-ticket", auth, safeAsyncRoute(async (req, res) =
     });
     return res.json({
       ok: true, transporte: "https", expires_in: Math.ceil(link.expiresInMs / 1000),
-      ...(formato === "video" ? { video_duration_seconds: validated.pedido?.video_generation?.model === "omni" ? 10 : 8 } : {}),
+      ...(formato === "video" ? { video_duration_seconds: videoDurationSeconds(validated.pedido) } : {}),
       download_path: `/pedidos/${encodeURIComponent(pedidoId)}/download-arquivo/${formato}?chave=${encodeURIComponent(link.token)}`
     });
   }
@@ -16464,7 +16497,7 @@ app.post("/pedidos/:id/download-ticket", auth, safeAsyncRoute(async (req, res) =
     ok: true,
     ticket: issued.token,
     expires_in: Math.ceil(issued.expiresInMs / 1000),
-    ...(formato === "video" ? { video_duration_seconds: validated.pedido?.video_generation?.model === "omni" ? 10 : 8 } : {}),
+    ...(formato === "video" ? { video_duration_seconds: videoDurationSeconds(validated.pedido) } : {}),
     download_path: `/pedidos/${encodeURIComponent(pedidoId)}/download-direto/${formato}`
   });
 }));
@@ -16494,7 +16527,7 @@ app.get("/pedidos/:id/download-arquivo/:formato", safeAsyncRoute(async (req, res
   if (!verification.ok) return weeklyPlanOrderAccessError(res, verification);
   res.setHeader("Content-Type", formato === "video" ? "video/mp4" : "image/png");
   res.setHeader("Content-Disposition", attachmentContentDisposition(
-    `${pedidoId}_${formato === "video" ? (validated.pedido?.video_generation?.model === "omni" ? "video_10s.mp4" : "video_8s.mp4") : "imagem.png"}`
+    `${pedidoId}_${formato === "video" ? `video_${videoDurationSeconds(validated.pedido)}s.mp4` : "imagem.png"}`
   ));
   res.on("finish", () => {
     // Transfer completion is not proof of saving to the phone. Preserve legacy
@@ -16627,7 +16660,7 @@ app.post("/pedidos/:id/download-direto/:formato", safeAsyncRoute(async (req, res
     res.setHeader("Content-Type", "video/mp4");
     res.setHeader(
       "Content-Disposition",
-      attachmentContentDisposition(`${pedidoId}_${validated.pedido?.video_generation?.model === "omni" ? "video_10s" : "video_8s"}.mp4`)
+      attachmentContentDisposition(`${pedidoId}_video_${videoDurationSeconds(validated.pedido)}s.mp4`)
     );
     return res.sendFile(validated.arquivo);
   }
@@ -17028,6 +17061,12 @@ app.post(
     const videoDest = path.join(base, "resultado_video.mp4");
 
     const videoFoiSolicitado = pedidoTemVideoSolicitado(pedidoAtual);
+    if (pedidoAtual.video_generation?.model === "duelo" && !videoFile) {
+      limparUploadsRequest(req);
+      return res.status(400).json({
+        ok: false, code: "DUELO_VIDEO_AUSENTE", error: "Envie a capa e o vídeo do Duelo de Escudos juntos."
+      });
+    }
     if (videoFile && !videoFoiSolicitado) {
       limparUploadsRequest(req);
       return res.status(400).json({
