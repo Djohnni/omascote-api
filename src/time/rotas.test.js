@@ -24,6 +24,7 @@ if (process.platform === "win32") sharp.cache(false);
 const token = bytes => randomBytes(bytes).toString("hex");
 const foto = (width, height, background) => sharp({ create: { width, height, channels: 3, background } });
 const jogador = (photoId, name = "César") => ({ photoId, name, x: 0.2, y: 0.3, w: 0.15, h: 0.24 });
+const uniforme = () => ({ x: 0.1, y: 0.2, w: 0.4, h: 0.8, mask: randomBytes(8192).toString("base64") });
 
 async function sucesso(resposta) {
   const dados = await resposta.json();
@@ -38,7 +39,7 @@ async function recusado(resposta) {
   assert.ok(dados.error);
 }
 
-async function iniciar(t) {
+async function iniciar(t, montarPacote) {
   const dataDir = await fs.mkdtemp(path.join(__dirname, ".teste-rotas-"));
   const clientes = { admin: { ativo: true }, cliente: { ativo: true, senha_hash: "DADO_PRIVADO" } };
   function authOpcional(req, res, next) {
@@ -54,15 +55,15 @@ async function iniciar(t) {
   }
   const chamadas = [];
   const app = express();
-  app.use(express.json());
   app.use("/time", createTimeRouter({
-    dataDir, auth, authOpcional, isAdmin: req => req.user?.whatsapp === "admin",
+    dataDir, auth, authOpcional, montarPacote, isAdmin: req => req.user?.whatsapp === "admin",
     readCustomers: () => clientes, ip: () => "127.0.0.1",
     avaliar: async (buffer, motivo) => {
       chamadas.push({ buffer, motivo });
       return { resultado: "rosto", rostos: [] };
     }
   }));
+  app.use(express.json());
   const server = app.listen(0, "127.0.0.1");
   t.after(async () => {
     const fechado = new Promise(resolve => server.close(resolve));
@@ -117,16 +118,89 @@ test("preserva a indicação de foto coletiva quando só um atleta dela ficou na
   await carregar();
   const individual = token(16);
   await sucesso(await enviar(individual));
-  const players = [jogador(grupo), jogador(individual, "Bento")];
+  const players = [{...jogador(grupo), uniform: uniforme()}, {...jogador(individual, "Bento"), uniform: null}];
   const fechar = groupPhotos => pedido("/time/concluir", {
     method: "POST", key: chave, body: { logo, players, groupPhotos }
   });
   await recusado(await fechar([token(16)]));
   await recusado(await fechar(grupo));
+  await recusado(await fechar([]));
   await sucesso(await fechar([grupo]));
   const [reg] = await listar();
   const gravado = JSON.parse(await fs.readFile(path.join(dataDir, "homenagens", reg.id, "pedido.json"), "utf8"));
   assert.deepEqual(gravado.photos.map(p => [p.id, p.group]), [[grupo, true], [individual, false]]);
+  assert.deepEqual(gravado.players[0].uniform, { x: 0.1, y: 0.2, w: 0.4, h: 0.8 });
+  assert.equal(gravado.players[1].uniform, undefined);
+});
+
+test("rejeita referência fora da foto ou do centro do rosto, máscara malformada e revisão inválida", async t => {
+  const { grupo, carregar, concluir, listar } = await iniciar(t);
+  await carregar();
+  const valido = uniforme();
+  const zeros = Buffer.alloc(8192).toString("base64");
+  const invalidos = [
+    false, "máscara", [], {}, { ...valido, x: -0.01 }, { ...valido, w: 0 }, { ...valido, h: "0.8" },
+    { ...valido, x: 0.31 }, { ...valido, y: 0.44, h: 0.5 }, { ...valido, w: 0.99 },
+    { ...valido, h: 0.95 }, { ...valido, review: null }, { ...valido, review: "false" },
+    { ...valido, mask: null }, { ...valido, mask: zeros.slice(0, -1) },
+    { ...valido, mask: Buffer.alloc(8191).toString("base64") },
+    { ...valido, mask: Buffer.alloc(8193).toString("base64") },
+    { ...valido, mask: zeros.slice(0, -2) + "B=" }, { ...valido, mask: "!" + zeros.slice(1) }
+  ];
+  for (const uniform of invalidos) {
+    await recusado(await concluir([{ ...jogador(grupo), uniform }, { ...jogador(grupo), x: 0.5 }]));
+  }
+  assert.deepEqual(await listar(), []);
+});
+
+test("apenas o gerador de download recebe as máscaras privadas na ordem correta", async t => {
+  const pacotes = [];
+  const { dataDir, grupo, carregar, pedido, concluir, listar, admin } = await iniciar(t,
+    async (dir, dados, saida) => {
+      pacotes.push(dados);
+      await new Promise(resolve=>saida.end("ok",resolve));
+    });
+  await carregar();
+  const a = { ...uniforme(), review: true };
+  const b = { ...uniforme(), x: 0.6, review: false };
+  const fila = [
+    { ...jogador(grupo), uniform: { ...a, descartado: "privado" } },
+    { ...jogador(grupo, "Luan"), x: 0.45, uniform: null },
+    { ...jogador(grupo, "Bento"), x: 0.7, uniform: b }
+  ];
+  await sucesso(await concluir(fila));
+  const lista = await listar();
+  const { id } = lista[0];
+  const pasta = path.join(dataDir, "homenagens", id);
+  const privado = path.join(pasta, "mascaras.json");
+  const lerMeta = async () => JSON.parse(await fs.readFile(path.join(pasta, "pedido.json"), "utf8"));
+  assert.ok(!JSON.stringify(lista).includes("uniform"));
+  assert.ok(!JSON.stringify(lista).includes(a.mask));
+  assert.deepEqual(JSON.parse(await fs.readFile(privado, "utf8")), [a.mask, null, b.mask]);
+  const antes = await lerMeta();
+  assert.ok(!JSON.stringify(antes).includes('"mask"'));
+  assert.ok(!JSON.stringify(antes).includes("descartado"));
+  const obterLink = async () => {
+    const r = await sucesso(await admin(id + "/download", "POST"));
+    assert.equal(r.status, "ready");
+    return r.url;
+  };
+  const url = await obterLink();
+  assert.equal(pacotes.length, 0);
+  assert.equal(await (await pedido(url)).text(), "ok");
+  assert.deepEqual(pacotes[0].players.map(p => p.uniform), [a, undefined, b]);
+  let depois = await lerMeta();
+  for (let i = 0; i < 100 && !depois.downloadedAt; i++) {
+    await esperar(50);
+    depois = await lerMeta();
+  }
+  assert.ok(depois.downloadedAt);
+  assert.deepEqual(depois.players, antes.players);
+
+  // Pedidos antigos ou sem os bits ainda devem ser baixados.
+  await fs.unlink(privado);
+  assert.equal(await (await pedido(await obterLink())).text(), "ok");
+  assert.ok(pacotes[1].players.every(p => p.uniform === undefined));
 });
 
 test("uma foto coletiva gera um pedido privado e um ZIP completo, removível após a baixa", async t => {
@@ -230,19 +304,25 @@ test("uma fila com 100 fotos individuais aceita envios consecutivos sem perder o
   assert.equal(chamadas.length, 0);
 });
 
-test("o teto de cem é aplicado aos rostos da fila em vez de contar arquivos", async t => {
-  const { grupo, carregar, concluir, listar } = await iniciar(t);
+test("a fila aceita cem rostos com máscaras em uma única foto e recusa excesso de tamanho", async t => {
+  const { dataDir, grupo, carregar, concluir, listar } = await iniciar(t);
   await carregar();
   const fila = Array.from({ length: 100 }, (_, i) => ({
     name: "Atleta " + (i + 1), photoId: grupo,
-    x: (i % 10) / 10, y: Math.floor(i / 10) / 10, w: 0.07, h: 0.07
+    x: (i % 10) / 10, y: Math.floor(i / 10) / 10, w: 0.07, h: 0.07,
+    uniform: { ...uniforme(), x: (i % 10) / 10, y: Math.floor(i / 10) / 10, w: 0.1, h: 0.1 }
   }));
   await recusado(await concluir([...fila, jogador(grupo)]));
+  await recusado(await concluir([{ ...jogador(grupo), excesso: "x".repeat(1250 * 1024) }]));
   assert.deepEqual(await listar(), []);
   await sucesso(await concluir(fila));
   const [pedido] = await listar();
   assert.equal(pedido.players, 100);
   assert.equal(pedido.photos, 1);
+  const pasta = path.join(dataDir, "homenagens", pedido.id);
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(pasta, "mascaras.json"), "utf8")),
+    fila.map(p => p.uniform.mask));
+  assert.ok((await fs.stat(path.join(pasta, "pedido.json"))).size < 64 * 1024);
 });
 
 test("uma classificação segura ou um motivo desconhecido nunca aciona a avaliação externa", async t => {

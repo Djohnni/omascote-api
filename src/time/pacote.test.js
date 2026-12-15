@@ -80,6 +80,9 @@ test("arquivos originais exatos, fila com homônimos e recortes sem o rosto vizi
   assert.match(csv, /"2";"César";"Jogadores\/002 - César.jpg";"Originais\/001.png"/);
   for (const p of elenco.players) {
     assert.equal(p.source, "recorte");
+    assert.equal(p.uniform, null);
+    assert.equal(p.review, true);
+    assert.deepEqual(p.references, [p.file]);
     assert.ok(p.crop.height > 200);
     assert.ok(p.crop.top < 90);
     const img = sharp(zip.get(p.file));
@@ -131,6 +134,9 @@ test("JPEG individual em Jogadores conserva todos os bytes, inclusive dimensões
   const [p] = players;
   assert.equal(p.source, "original");
   assert.equal(p.crop, null);
+  assert.equal(p.uniform, null);
+  assert.equal(p.review, false);
+  assert.deepEqual(p.references, [p.file]);
   assert.equal(p.file, "Jogadores/001 - César.jpg");
   assert.equal(p.original, "Originais/001.jpg");
   assert.deepEqual(zip.get(p.original), original);
@@ -139,6 +145,59 @@ test("JPEG individual em Jogadores conserva todos os bytes, inclusive dimensões
   assert.equal(meta.width, 480);
   assert.equal(meta.height, 800);
   assert.equal(meta.orientation, 6);
+});
+
+function selecao(teste, area = {x:0,y:0,w:1,h:1}) {
+  const bits=Buffer.alloc(8192);
+  for (let i=0; i<65536; i++) {
+    if (teste((i%256+.5)/256,(Math.floor(i/256)+.5)/256)) bits[i>>3] |= 1<<(i&7);
+  }
+  return {...area,mask:bits.toString("base64")};
+}
+
+test("duas referências por atleta preservam a ordem, escondem a outra camisa e não carregam a máscara", async t => {
+  const {dir,saida,pedido,foto}=await preparar(t);
+  pedido.players[0].uniform=selecao((x,y)=>x>.51 && x<.95 && y>.05 && y<.96);
+  pedido.players[1].uniform=selecao((x,y)=>x>.11 && x<.97 && y>.06 && y<.96,{x:0,y:.015,w:.5,h:.98});
+  await gerarPacote(dir,pedido,saida);
+  const zip=await entradas(saida);
+  const {players}=JSON.parse(zip.get("elenco.json"));
+  assert.equal(zip.size,8);
+  assert.deepEqual(zip.get("Originais/001.png"),foto);
+  assert.ok(!zip.get("elenco.json").toString().includes("mask"));
+  for (const [i,p] of players.entries()) {
+    assert.equal(p.review,false);
+    assert.equal(p.uniform,"Uniformes/00"+(i+1)+" - César.jpg");
+    assert.deepEqual(p.references,[p.file,p.uniform]);
+    assert.ok(zip.get("elenco.csv").toString().includes(p.uniform));
+    assert.ok(p.uniformCrop.height>p.crop.height);
+    for (const nome of p.references) {
+      const img=sharp(zip.get(nome));
+      const {data,info}=await img.raw().toBuffer({resolveWithObject:true});
+      assert.equal(info.channels,3);
+      let vistos=0;
+      for (let k=0;k<data.length;k+=3) {
+        const diferenca=(data[k+2]-data[k])*(i?-1:1);
+        assert.ok(diferenca>-50,"a cor da outra camisa deve estar oculta");
+        if(diferenca>120) vistos++;
+      }
+      assert.ok(vistos>info.width*info.height*.35);
+    }
+  }
+});
+
+test("uma máscara sem seleção confiável sinaliza revisão e nunca oferece o grupo como uniforme", async t => {
+  const {dir,saida,pedido}=await preparar(t);
+  pedido.players[0].uniform=selecao(()=>false);
+  pedido.players[1].uniform=selecao(()=>true);
+  await gerarPacote(dir,pedido,saida);
+  const zip=await entradas(saida);
+  for(const p of JSON.parse(zip.get("elenco.json")).players) {
+    assert.equal(p.review,true);
+    assert.equal(p.uniform,null);
+    assert.deepEqual(p.references,[p.file]);
+  }
+  assert.match(zip.get("elenco.csv").toString(),/Separar uniforme manualmente/);
 });
 
 test("100 jogadores em uma única imagem e limite na fila", async t => {

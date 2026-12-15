@@ -4,6 +4,7 @@ const path = require("node:path");
 const fs = require("node:fs/promises");
 const { createHash, randomBytes } = require("node:crypto");
 const { promisify } = require("node:util");
+const { setTimeout: esperar } = require("node:timers/promises");
 const express = require("express");
 const multer = require("multer");
 const sharp = require("sharp");
@@ -25,8 +26,47 @@ async function ler(file) {
 }
 async function salvar(file, obj) {
   const tmp = file + "." + unico() + ".part";
-  await fs.writeFile(tmp, JSON.stringify(obj), { flag: "wx", mode: 0o600 });
-  await fs.rename(tmp, file);
+  try {
+    await fs.writeFile(tmp, JSON.stringify(obj), { flag: "wx", mode: 0o600 });
+    for (let i=0; ; i++) {
+      try { return await fs.rename(tmp, file); }
+      catch (err) {
+        // No Windows uma leitura simultânea do painel pode reter o arquivo
+        // por alguns milissegundos. Repetir a troca sem remover o anterior.
+        if (process.platform !== "win32" || i>=5 || !["EPERM","EBUSY","EACCES"].includes(err.code)) throw err;
+        await esperar(25*(i+1));
+      }
+    }
+  } catch (err) {
+    await fs.rm(tmp, {force:true}).catch(()=>{});
+    throw err;
+  }
+}
+function areaValida({x,y,w,h}) {
+  return [x,y,w,h].every(Number.isFinite) && w >= 0.000001 && h >= 0.000001 &&
+    x >= 0 && y >= 0 && x < 1 && y < 1 && x+w <= 1.000001 && y+h <= 1.000001;
+}
+function mascaraValida(mask) {
+  // Um bit por pixel. Buffer.from aceita variações de base64, por isso a comparação final.
+  const tamanho = 256 * 256 / 8;
+  if (typeof mask !== "string" || mask.length !== 4 * Math.ceil(tamanho / 3)) return false;
+  const bytes = Buffer.from(mask, "base64");
+  return bytes.length === tamanho && bytes.toString("base64") === mask;
+}
+function separarMascaras(players, linhas, photos) {
+  const coletivas = new Set(photos.filter(f => f.group).map(f => f.id));
+  return players.map((p, i) => {
+    const u = linhas[i].uniform;
+    if (u == null) return null;
+    const cx = p.x + p.w / 2, cy = p.y + p.h / 2;
+    exigir(coletivas.has(p.photoId) && typeof u === "object" && !Array.isArray(u) &&
+      areaValida(u) && cx >= u.x && cx <= u.x + u.w && cy >= u.y && cy <= u.y + u.h &&
+      (u.review === undefined || typeof u.review === "boolean") && mascaraValida(u.mask),
+      400, "Confira a referência do uniforme de cada jogador.");
+    p.uniform = { x: u.x, y: u.y, w: u.w, h: u.h };
+    if (u.review !== undefined) p.uniform.review = u.review;
+    return u.mask;
+  });
 }
 function elenco(body) {
   exigir(HEX.test(String(body?.logo)) && typeof body.logo === "string",400,"Envie o logo do time.");
@@ -38,17 +78,17 @@ function elenco(body) {
     exigir(nome && nome.length <= 80 && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(nome),
       400,"Preencha o nome de cada jogador.");
     exigir(typeof photoId === "string" && HEX.test(photoId) && photoId !== body.logo &&
-      [x,y,w,h].every(Number.isFinite) && w >= 0.000001 && h >= 0.000001 && x >= 0 && y >= 0 && x < 1 && y < 1 &&
-      x+w <= 1.000001 && y+h <= 1.000001,400,"Confira os recortes dos jogadores.");
+      areaValida(row),400,"Confira os recortes dos jogadores.");
     return {name:nome, photoId, x, y, w, h};
   });
 }
-function createTimeRouter({dataDir, auth, authOpcional, isAdmin, readCustomers, ip, avaliar = revisar}) {
+function createTimeRouter({dataDir, auth, authOpcional, isAdmin, readCustomers, ip, avaliar = revisar, montarPacote = gerarPacote}) {
   const router = express.Router();
   const base = path.resolve(dataDir, "homenagens");
   const root = id => path.join(base,id);
   const meta = id => path.join(root(id),"pedido.json");
   const arquivo = (id,file) => path.join(root(id),file);
+  const mascaras = id => arquivo(id, "mascaras.json");
   const tickets = new Map(), limites = new Map();
   let filaImagens = Promise.resolve();
   const usando = new Set(), baixando = new Set();
@@ -181,7 +221,7 @@ function createTimeRouter({dataDir, auth, authOpcional, isAdmin, readCustomers, 
     res.json({ok:true});
   })));
 
-  router.post("/concluir",sessao,authOpcional,express.json({limit:"64kb"}),rota((req,res)=>exclusivo(req,async id=>{
+  router.post("/concluir",sessao,authOpcional,express.json({limit:"1200kb"}),rota((req,res)=>exclusivo(req,async id=>{
     const anterior=await ler(meta(id));
     if(anterior) return res.json({ok:true,code:anterior.code});
     const players=elenco(req.body), logo={file:req.body.logo};
@@ -191,6 +231,7 @@ function createTimeRouter({dataDir, auth, authOpcional, isAdmin, readCustomers, 
     const photos=[...new Set(players.map(p=>p.photoId))].map(file=>({
       file,id:file,group:grupos.includes(file)||players.filter(j=>j.photoId===file).length>1
     }));
+    const masks = separarMascaras(players, req.body.players, photos);
     const ativos=new Set([logo.file,...photos.map(p=>p.file)]);
     const arquivos=await fs.readdir(root(id)).catch(()=>[]);
     exigir([...ativos].every(f=>arquivos.includes(f)),409,"Faltam fotos. Toque em enviar novamente.");
@@ -200,6 +241,9 @@ function createTimeRouter({dataDir, auth, authOpcional, isAdmin, readCustomers, 
       id,code:id.slice(0,10).toUpperCase(),createdAt:new Date().toISOString(),
       cliente: String(cliente?.nome_time || cliente?.nome || "").slice(0,80),players,logo,photos
     };
+    // Publicar o pedido apenas após guardar as máscaras, sem sobrecarregar a listagem.
+    if (masks.some(Boolean)) await salvar(mascaras(id), masks);
+    else if (arquivos.includes("mascaras.json")) await fs.rm(mascaras(id), { force: true });
     await salvar(meta(id),pedido);
     res.status(201).json({ok:true,code:pedido.code});
   })));
@@ -227,6 +271,20 @@ function createTimeRouter({dataDir, auth, authOpcional, isAdmin, readCustomers, 
     exigir(pedido,404,"Envio não encontrado.");
     return pedido;
   }
+  async function paraDownload(id, pedido) {
+    if (!pedido.players.some(p => p.uniform)) return pedido;
+    const masks = await ler(mascaras(id));
+    // Só esta cópia recebe os bits. A confirmação de download salva o pedido sem eles.
+    const players = pedido.players.map((p,i) => {
+      if (!p.uniform) return p;
+      const { uniform, ...atleta } = p;
+      if (Array.isArray(masks) && mascaraValida(masks[i])) {
+        atleta.uniform = { ...uniform, mask: masks[i] };
+      }
+      return atleta;
+    });
+    return { ...pedido, players };
+  }
   router.post("/admin/:id/download",rota(async(req,res)=>{
     const id=req.params.id;
     await confirmado(id);
@@ -247,7 +305,7 @@ function createTimeRouter({dataDir, auth, authOpcional, isAdmin, readCustomers, 
     try {
       // Monta direto no fluxo HTTP. O disco não precisa de uma segunda cópia.
       res.attachment("Homenagem-"+pedido.code+".zip");
-      await gerarPacote(root(id),pedido,res);
+      await montarPacote(root(id),await paraDownload(id,pedido),res);
       if(res.writableFinished) {
         pedido.downloadedAt=new Date().toISOString();
         await salvar(meta(id),pedido);

@@ -7,6 +7,7 @@ const { once } = require("node:events");
 const { pipeline } = require("node:stream/promises");
 const { ZipArchive } = require("archiver");
 const sharp = require("sharp");
+const { prepararUniforme, referencia } = require("./uniformes");
 
 const opcoes = { limitInputPixels: 60_000_000, failOn: "error" };
 const numero = n => String(n).padStart(3, "0");
@@ -24,8 +25,10 @@ function campoCSV(valor) {
 }
 
 function montarCSV(jogadores) {
-  const linhas = [["Ordem", "Nome", "Foto para a arte", "Foto original", "Referência"]];
-  for (const p of jogadores) linhas.push([p.order, p.name, p.file, p.original, p.source === "original" ? "Foto inteira" : "Recorte do grupo"]);
+  const linhas = [["Ordem", "Nome", "Foto para a arte", "Foto original", "Referência", "Corpo e uniforme", "Conferência"]];
+  for (const p of jogadores) linhas.push([p.order, p.name, p.file, p.original,
+    p.source === "original" ? "Foto inteira" : "Rosto", p.uniform || "",
+    p.review ? (p.uniform ? "Conferir recorte" : "Separar uniforme manualmente") : ""]);
   return "\uFEFF" + linhas.map(linha => linha.map(campoCSV).join(";")).join("\r\n") + "\r\n";
 }
 
@@ -89,7 +92,7 @@ async function preparar(raiz, pedido, destino) {
       !Array.isArray(photos) || !photos.length) throw new Error("elenco_invalido");
   const escudo = await abrirImagem(raiz, logo.file, destino);
   const arquivos = new Map();
-  const dados = { version: 2, id, createdAt, logo: { file: "Escudo." + escudo.ext }, photos: [], players: [] };
+  const dados = { version: 3, id, createdAt, logo: { file: "Escudo." + escudo.ext }, photos: [], players: [] };
   for (const foto of photos) {
     if (foto.id == null || arquivos.has(foto.id)) throw new Error("foto_invalida");
     const imagem = await abrirImagem(raiz, foto.file, destino);
@@ -107,12 +110,22 @@ async function preparar(raiz, pedido, destino) {
     const order = dados.players.length + 1;
     const name = p.name.trim();
     validarRosto(p);
-    const file = "Jogadores/" + numero(order) + " - " + nomeArquivo(name) + "." + (foto.group ? "jpg" : foto.ext);
-    const crop = foto.group ? recorte(p, foto.rostos, foto) : null;
+    const base = numero(order) + " - " + nomeArquivo(name);
+    const file = "Jogadores/" + base + "." + (foto.group ? "jpg" : foto.ext);
+    const mascara = foto.group ? prepararUniforme(p, foto.rostos, foto) : null;
+    const crop = foto.group ? recorte(p, mascara ? [] : foto.rostos, foto) : null;
+    if (mascara) {
+      // A camisa tem uma referência própria. Aproximar o retrato sem perder o cabelo.
+      crop.top = Math.max(0, Math.floor((p.y-.64*p.h)*foto.height));
+      crop.height = Math.min(foto.height, Math.ceil((p.y+1.33*p.h)*foto.height))-crop.top;
+    }
     const source = foto.group ? "recorte" : "original";
-    const jogador = { order, name, file, source, photoId, original: foto.file, x, y, w, h, crop };
+    const uniform = mascara ? "Uniformes/" + base + ".jpg" : null;
+    const review = foto.group && (!mascara || mascara.review);
+    const jogador = { order, name, file, source, photoId, original: foto.file, x, y, w, h, crop,
+      uniform, uniformCrop:mascara?.crop || null, review, references:uniform ? [file,uniform] : [file] };
     dados.players.push(jogador);
-    foto.jogadores.push(jogador);
+    foto.jogadores.push({ ...jogador, mascara });
   }
   return { dados, escudo, arquivos };
 }
@@ -132,11 +145,11 @@ async function anexarFoto(foto, anexar) {
       .flatten({ background: "#fff" }).toColourspace("srgb").raw().toBuffer();
   }
   for (const p of foto.jogadores) {
-    const img = pixels
+    const abrir = () => pixels
       ? sharp(pixels, { raw: { width: foto.width, height: foto.height, channels: 3 } })
       : sharp(foto.origem, opcoes).autoOrient().flatten({ background: "#fff" });
-    const jpg = await img.extract(p.crop).jpeg({ quality: 96, chromaSubsampling: "4:4:4" }).toBuffer();
-    await anexar(jpg, p.file);
+    await anexar(await referencia(abrir(), p.crop, p.mascara), p.file);
+    if (p.uniform) await anexar(await referencia(abrir(), p.uniformCrop, p.mascara), p.uniform);
   }
 }
 
