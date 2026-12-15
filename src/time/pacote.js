@@ -8,6 +8,7 @@ const { pipeline } = require("node:stream/promises");
 const { ZipArchive } = require("archiver");
 const sharp = require("sharp");
 const { prepararUniforme, referencia } = require("./uniformes");
+const { validarPatrocinadores } = require("./patrocinadores");
 
 const opcoes = { limitInputPixels: 60_000_000, failOn: "error" };
 const numero = n => String(n).padStart(3, "0");
@@ -90,6 +91,7 @@ async function preparar(raiz, pedido, destino) {
   const { id, createdAt, logo, photos, players } = pedido;
   if (!Array.isArray(players) || !players.length || players.length > 100 ||
       !Array.isArray(photos) || !photos.length) throw new Error("elenco_invalido");
+  const sponsors = validarPatrocinadores(pedido);
   const escudo = await abrirImagem(raiz, logo.file, destino);
   const arquivos = new Map();
   const dados = { version: 3, id, createdAt, logo: { file: "Escudo." + escudo.ext }, photos: [], players: [] };
@@ -127,7 +129,19 @@ async function preparar(raiz, pedido, destino) {
     dados.players.push(jogador);
     foto.jogadores.push({ ...jogador, mascara });
   }
-  return { dados, escudo, arquivos };
+  const marcas = [];
+  if (sponsors.length) dados.sponsors = [];
+  for (const [i, sponsor] of sponsors.entries()) {
+    const order = i + 1;
+    let file = "";
+    if (sponsor.file) {
+      const imagem = await abrirImagem(raiz, sponsor.file, destino);
+      file = "Patrocinadores/" + numero(order) + "." + imagem.ext;
+      marcas.push({ origem: imagem.origem, file });
+    }
+    dados.sponsors.push({ order, name: sponsor.name, file });
+  }
+  return { dados, escudo, arquivos, marcas };
 }
 
 async function anexarFoto(foto, anexar) {
@@ -156,7 +170,7 @@ async function anexarFoto(foto, anexar) {
 async function gerarPacote(dir, pedido, saida) {
   const raiz = await fs.promises.realpath(dir);
   const destino = typeof saida === "string" ? path.resolve(saida) : null;
-  const { dados, escudo, arquivos } = await preparar(raiz, pedido, destino);
+  const { dados, escudo, arquivos, marcas } = await preparar(raiz, pedido, destino);
   const temporario = destino && destino + "." + randomUUID() + ".part";
   const zip = new ZipArchive({ store: true });
   const controle = new AbortController();
@@ -183,6 +197,7 @@ async function gerarPacote(dir, pedido, saida) {
     await anexar(JSON.stringify(dados, null, 2) + "\n", "elenco.json");
     await anexar(montarCSV(dados.players), "elenco.csv");
     for (const foto of arquivos.values()) await anexarFoto(foto, anexar);
+    for (const marca of marcas) await anexar(fs.createReadStream(marca.origem), marca.file);
     await Promise.all([zip.finalize(), gravacao]);
     if (temporario) await fs.promises.rename(temporario, destino);
     return destino;

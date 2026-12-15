@@ -73,6 +73,8 @@ test("arquivos originais exatos, fila com homônimos e recortes sem o rosto vizi
   assert.deepEqual(await fs.readFile(path.join(dir, "grupo.jpg")), foto);
   const elenco = JSON.parse(zip.get("elenco.json"));
   assert.equal(elenco.id, pedido.id);
+  assert.equal(elenco.version, 3);
+  assert.ok(!Object.hasOwn(elenco, "sponsors"));
   assert.equal(elenco.createdAt, pedido.createdAt);
   assert.deepEqual(elenco.players.map(p => p.file), ["Jogadores/001 - César.jpg", "Jogadores/002 - César.jpg"]);
   const csv = zip.get("elenco.csv").toString();
@@ -94,6 +96,47 @@ test("arquivos originais exatos, fila com homônimos e recortes sem o rosto vizi
     assert.ok(cor[p.order === 1 ? 2 : 0].mean > 252);
     assert.ok(cor[p.order === 1 ? 0 : 2].mean < 3);
   }
+});
+
+test("sete patrocinadores preservam ordem, nomes, transparência e formato original sem recortes", async t => {
+  const { dir, saida, pedido } = await preparar(t);
+  const logos = [
+    await sharp({create:{width:130,height:82,channels:4,background:"#abba0099"}}).png().toBuffer(),
+    await amostra(42,90,"orange").webp().toBuffer(),
+    await amostra(320,115,"gray").jpeg().toBuffer(),
+    await amostra(128,250,"red").avif().toBuffer()
+  ];
+  const ids = ["1","2","3","4"].map(c=>c.repeat(32));
+  for (const [i,id] of ids.entries()) await fs.writeFile(path.join(dir,id),logos[i]);
+  pedido.sponsors = [
+    {name:"Padaria",file:ids[0]}, {name:"Ótica", file:""}, {name:"Café",file:ids[1]},
+    {name:"Academia"}, {name:"Loja",file:ids[2]}, {name:"Loja"}, {name:"Autopeças",file:ids[3]}
+  ];
+  await gerarPacote(dir,pedido,saida);
+  const zip = await entradas(saida);
+  const dados = JSON.parse(zip.get("elenco.json"));
+  const caminhos = ["001.png", "", "003.webp", "", "005.jpg", "", "007.avif"];
+  assert.equal(dados.version, 3);
+  assert.equal(dados.players.length, 2);
+  assert.equal(dados.photos.length, 1);
+  assert.deepEqual(dados.sponsors, pedido.sponsors.map(({name},i)=>({
+    order:i+1,name,file:caminhos[i] ? "Patrocinadores/"+caminhos[i] : ""
+  })));
+  assert.equal(zip.size, 6 + logos.length);
+  assert.deepEqual(dados.sponsors.filter(s=>s.file).map(s=>zip.get(s.file)), logos);
+  assert.ok(!zip.get("elenco.csv").includes("Padaria"));
+});
+
+test("arquivo de patrocinador ausente ou indevido não cria pacote parcial", async t => {
+  const { dir, saida, pedido } = await preparar(t);
+  for (const file of ["../externo", "f".repeat(32), "escudo", "grupo.jpg"]) {
+    pedido.sponsors = [{ name:"Patrocínio", file }];
+    await assert.rejects(gerarPacote(dir,pedido,saida));
+    await assert.rejects(fs.access(saida), {code:"ENOENT"});
+  }
+  pedido.sponsors = [];
+  await gerarPacote(dir,pedido,saida);
+  assert.ok(!Object.hasOwn(JSON.parse((await entradas(saida)).get("elenco.json")), "sponsors"));
 });
 
 test("foto coletiva com apenas um jogador mantido conserva o recorte orientado e o nome seguro", async t => {

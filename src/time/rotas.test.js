@@ -210,6 +210,7 @@ test("uma foto coletiva gera um pedido privado e um ZIP completo, removível ap�
   const players = [jogador(grupo), { ...jogador(grupo, "Luan"), x: 0.65 }];
   const resposta = await sucesso(await concluir(players));
   assert.ok(resposta.code);
+  assert.equal(resposta.sponsors, 0);
   assert.equal((await sucesso(await concluir(players))).code, resposta.code);
   assert.equal(chamadas.length, 0);
   assert.equal((await admin("pedidos", "GET", null)).status, 401);
@@ -223,6 +224,7 @@ test("uma foto coletiva gera um pedido privado e um ZIP completo, removível ap�
   assert.equal(registro.code, resposta.code);
   assert.equal(registro.players, 2);
   assert.equal(registro.photos, 1);
+  assert.equal(registro.sponsors, 0);
   assert.ok(!registro.downloadedAt);
   assert.match(String(registro.firstNames), /César/);
   const detalhes = JSON.stringify(lista);
@@ -288,8 +290,70 @@ test("cada envio usa sua própria chave, exige imagens válidas e valida os dado
   assert.equal(chamadas.length, 0);
 });
 
-test("uma fila com 100 fotos individuais aceita envios consecutivos sem perder o recibo", async t => {
-  const { carregar, enviar, grupo, concluir, listar, chamadas } = await iniciar(t);
+test("sete patrocinadores com e sem logo acompanham o elenco, na ordem, com recibo idempotente", async t => {
+  const {dataDir, carregar, enviar, grupo, logo, pedido, chave, listar, admin, chamadas} = await iniciar(t);
+  assert.equal((await sucesso(await pedido("/time/sistema/status"))).sponsors, true);
+  await carregar();
+  const marca = token(16), removida = token(16), outra = token(16);
+  const png = await foto(310, 60, "#447755").png().toBuffer();
+  await sucesso(await enviar(removida));
+  await sucesso(await enviar(marca, png));
+  await sucesso(await enviar(outra));
+  const sponsors = [
+    { name: "   Farma\u0301cia ", file: marca, order: 88, extra: "descartar" },
+    { name: "Mercado", file: "" }, { name: "Padaria" }, { name: "Oficina", file: outra },
+    { name: "Posto" }, { name: "Gráfica" }, { name: "Serralheria" }
+  ];
+  const players = [{...jogador(grupo),uniform:uniforme()}, {...jogador(grupo, "Luan"), x:0.65}];
+  const fechar = lista => pedido("/time/concluir", {
+    method:"POST",key:chave,body:{logo,players,sponsors:lista}
+  });
+  const recibo = await sucesso(await fechar(sponsors));
+  assert.equal(recibo.sponsors, 7);
+  assert.deepEqual(await sucesso(await fechar([])), recibo);
+  const [p] = await listar();
+  assert.equal(p.players, 2);
+  assert.equal(p.photos, 1);
+  assert.equal(p.sponsors, 7);
+  assert.ok(!JSON.stringify(p).includes(marca));
+  const dir = path.join(dataDir, "homenagens", p.id);
+  const salvo = JSON.parse(await fs.readFile(path.join(dir, "pedido.json"), "utf8"));
+  assert.deepEqual(salvo.sponsors, sponsors.map(({name,file = ""})=>({name:name.trim().normalize("NFC"),file})));
+  assert.deepEqual(await fs.readFile(path.join(dir, marca)), png);
+  assert.ok(!(await fs.readdir(dir)).includes(removida));
+  const download = await sucesso(await admin(p.id+"/download", "POST"));
+  const zip = Buffer.from(await (await pedido(download.url)).arrayBuffer());
+  assert.ok(zip.includes("Patrocinadores/001.png"));
+  assert.ok(zip.includes("Patrocinadores/004.jpg"));
+  assert.ok(zip.includes("Farmácia"));
+  assert.ok(!zip.includes(marca));
+  assert.equal(chamadas.length, 0);
+});
+
+test("recusa patrocinadores inválidos, arquivos repetidos ou de outro envio e permite corrigir", async t => {
+  const { carregar, enviar, grupo, logo, pedido, chave, listar, chamadas } = await iniciar(t);
+  await carregar();
+  const file = token(16), externo = token(16), name = "Loja";
+  await sucesso(await enviar(file));
+  await sucesso(await enviar(externo, undefined, token(32)));
+  const fechar = sponsors => pedido("/time/concluir", {
+    method:"POST",key:chave,body:{logo,players:[jogador(grupo)],sponsors}
+  });
+  for (const invalido of [
+    null, {}, "teste", [null], [false], [{}], [{name:12}], [{name:"  "}],
+    [{name:"a".repeat(81)}], [{name:"A\u202eB"}], [{name:"A\u0000B"}], [{name:"A\ud800"}],
+    [{name,file:null}], [{name,file:[file]}], [{name,file:"../foto"}], [{name,file:logo}],
+    [{name,file:grupo}], [{name,file},{name:"Outra",file}], [{name,file:externo}],
+    [{name,file:token(16)}], Array.from({length:101},()=>({name}))
+  ]) await recusado(await fechar(invalido));
+  assert.deepEqual(await listar(), []);
+  await sucesso(await fechar([{name:"A".repeat(80),file}]));
+  assert.equal((await listar())[0].sponsors, 1);
+  assert.equal(chamadas.length, 0);
+});
+
+test("100 fotos individuais e 100 logos usam os limites independentes de atletas e marcas", async t => {
+  const { carregar, enviar, grupo, pedido, chave, logo, listar, chamadas } = await iniciar(t);
   await carregar();
   const fila = [jogador(grupo)];
   for (let i = 1; i < 100; i++) {
@@ -297,10 +361,17 @@ test("uma fila com 100 fotos individuais aceita envios consecutivos sem perder o
     await sucesso(await enviar(fotoId));
     fila.push(jogador(fotoId, "Atleta " + (i + 1)));
   }
-  await sucesso(await concluir(fila));
-  const [pedido] = await listar();
-  assert.equal(pedido.players, 100);
-  assert.equal(pedido.photos, 100);
+  const sponsors = Array.from({length:100}, (_,i)=>({ name:"Marca "+(i+1), file:token(16) }));
+  const png = await foto(60, 30, "#559922").png().toBuffer();
+  for (const {file} of sponsors) await sucesso(await enviar(file, png));
+  const recibo = await sucesso(await pedido("/time/concluir", {
+    method:"POST",key:chave,body:{logo,players:fila,sponsors}
+  }));
+  const [registro] = await listar();
+  assert.equal(registro.sponsors, 100);
+  assert.equal(recibo.sponsors, 100);
+  assert.equal(registro.players, 100);
+  assert.equal(registro.photos, 100);
   assert.equal(chamadas.length, 0);
 });
 

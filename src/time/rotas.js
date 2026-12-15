@@ -10,8 +10,11 @@ const multer = require("multer");
 const sharp = require("sharp");
 const { gerarPacote } = require("./pacote");
 const { revisar, motivoValido, chaveTime } = require("./revisao");
+const { MAX_PATROCINADORES, PatrocinadoresInvalidos, validarPatrocinadores } = require("./patrocinadores");
 
 const MB = 1024 ** 2;
+const TAMANHO_IMAGEM = 25 * MB;
+const ARQUIVOS_BASE = 150; // Escudo, até 100 fotos e margem para substituições.
 const HORA = 3600000;
 const HEX = /^[0-9a-f]{32}$/;
 const ID = /^[0-9a-f]{64}$/;
@@ -96,7 +99,7 @@ function createTimeRouter({dataDir, auth, authOpcional, isAdmin, readCustomers, 
   const temp = multer({storage:multer.diskStorage({
     destination(req,file,cb){cb(null,root(req.pedidoId));},
     filename(req,file,cb){cb(null,unico()+".part");}
-  }), limits:{files:1,fields:0,fileSize:25*MB,parts:2}}).single("arquivo");
+  }), limits:{files:1,fields:0,fileSize:TAMANHO_IMAGEM,parts:2}}).single("arquivo");
   const previa = multer({storage:multer.memoryStorage(), limits:{files:1,fields:2,
     fieldSize:40,fileSize:800*1024,parts:4}}).single("arquivo");
   function cota(chave, max, periodo = HORA) {
@@ -145,7 +148,7 @@ function createTimeRouter({dataDir, auth, authOpcional, isAdmin, readCustomers, 
     res.set({"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer"});
     next();
   });
-  router.get("/sistema/status",(req,res)=>res.json({ok:true, revisao:Boolean(chaveTime())}));
+  router.get("/sistema/status",(req,res)=>res.json({ok:true, revisao:Boolean(chaveTime()), sponsors:true}));
   function sessao(req,res,next) {
     const chave=req.get("X-Time-Key");
     exigir(chave && ID.test(chave),400,"Reabra a página de envio.");
@@ -196,11 +199,17 @@ function createTimeRouter({dataDir, auth, authOpcional, isAdmin, readCustomers, 
     const arquivos=(await fs.readdir(root(id))).filter(f=>HEX.test(f));
     if(arquivos.includes(file)) return res.json({ok:true});
     // Pode haver arquivos substituídos depois de uma falha de rede.
-    exigir(arquivos.length<150,413,"Muitas tentativas neste envio. Reabra a página.");
+    exigir(arquivos.length < ARQUIVOS_BASE + MAX_PATROCINADORES,413,"Muitas tentativas neste envio. Reabra a página.");
     await espaco(30*MB);
     try {
       await promisify(temp)(req,res);
       exigir(req.file,400,"Selecione uma imagem.");
+      // A participação de mais marcas não aumenta o limite de disco por envio.
+      if (arquivos.length >= ARQUIVOS_BASE) {
+        const tamanhos = await Promise.all(arquivos.map(f => fs.stat(arquivo(id,f))));
+        const bytes = tamanhos.reduce((total, info) => total + info.size, req.file.size);
+        exigir(bytes <= ARQUIVOS_BASE * TAMANHO_IMAGEM,413,"Reduza o tamanho das imagens deste pedido.");
+      }
       const origem=req.file.path;
       let info;
       try {
@@ -223,7 +232,7 @@ function createTimeRouter({dataDir, auth, authOpcional, isAdmin, readCustomers, 
 
   router.post("/concluir",sessao,authOpcional,express.json({limit:"1200kb"}),rota((req,res)=>exclusivo(req,async id=>{
     const anterior=await ler(meta(id));
-    if(anterior) return res.json({ok:true,code:anterior.code});
+    if(anterior) return res.json({ok:true,code:anterior.code,sponsors:anterior.sponsors?.length ?? 0});
     const players=elenco(req.body), logo={file:req.body.logo};
     const grupos=req.body.groupPhotos ?? [];
     exigir(Array.isArray(grupos) && grupos.length<=100 &&
@@ -232,7 +241,9 @@ function createTimeRouter({dataDir, auth, authOpcional, isAdmin, readCustomers, 
       file,id:file,group:grupos.includes(file)||players.filter(j=>j.photoId===file).length>1
     }));
     const masks = separarMascaras(players, req.body.players, photos);
+    const sponsors = validarPatrocinadores({ sponsors:req.body.sponsors, logo, photos });
     const ativos=new Set([logo.file,...photos.map(p=>p.file)]);
+    for (const {file} of sponsors) if (file) ativos.add(file);
     const arquivos=await fs.readdir(root(id)).catch(()=>[]);
     exigir([...ativos].every(f=>arquivos.includes(f)),409,"Faltam fotos. Toque em enviar novamente.");
     for(const f of arquivos) if(HEX.test(f)&& !ativos.has(f)) await fs.rm(arquivo(id,f),{force:true});
@@ -241,11 +252,12 @@ function createTimeRouter({dataDir, auth, authOpcional, isAdmin, readCustomers, 
       id,code:id.slice(0,10).toUpperCase(),createdAt:new Date().toISOString(),
       cliente: String(cliente?.nome_time || cliente?.nome || "").slice(0,80),players,logo,photos
     };
+    if (sponsors.length) pedido.sponsors = sponsors;
     // Publicar o pedido apenas após guardar as máscaras, sem sobrecarregar a listagem.
     if (masks.some(Boolean)) await salvar(mascaras(id), masks);
     else if (arquivos.includes("mascaras.json")) await fs.rm(mascaras(id), { force: true });
     await salvar(meta(id),pedido);
-    res.status(201).json({ok:true,code:pedido.code});
+    res.status(201).json({ok:true,code:pedido.code,sponsors:sponsors.length});
   })));
 
   router.use("/admin",auth,(req,res,next)=>{
@@ -260,6 +272,7 @@ function createTimeRouter({dataDir, auth, authOpcional, isAdmin, readCustomers, 
       const p=await ler(meta(id));
       if(p) pedidos.push({
         id,code:p.code,createdAt:p.createdAt,players:p.players.length,photos:p.photos.length,
+        sponsors:p.sponsors?.length ?? 0,
         firstNames:p.players.slice(0,5).map(j=>j.name),cliente:p.cliente,downloadedAt:p.downloadedAt||null
       });
     }
@@ -330,6 +343,7 @@ function createTimeRouter({dataDir, auth, authOpcional, isAdmin, readCustomers, 
   }));
   router.use((err,req,res,next)=>{
     if(res.headersSent) return next(err);
+    if(err instanceof PatrocinadoresInvalidos) return res.status(400).json({ok:false,error:err.message});
     if (err.publico) return res.status(err.publico).json({ok:false,error:err.message});
     if (err instanceof multer.MulterError || err.status===413 || err.status===400) {
       return res.status(400).json({ok:false,error:"Confira o envio. Cada foto pode ter até 25 MB."});
