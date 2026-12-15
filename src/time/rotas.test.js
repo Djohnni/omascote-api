@@ -112,6 +112,23 @@ async function iniciar(t) {
   return { dataDir, clientes, chamadas, chave, grupo, logo, pedido, enviar, carregar, concluir, admin, listar };
 }
 
+test("preserva a indicação de foto coletiva quando só um atleta dela ficou na fila", async t => {
+  const { dataDir, chave, grupo, logo, pedido, enviar, carregar, listar } = await iniciar(t);
+  await carregar();
+  const individual = token(16);
+  await sucesso(await enviar(individual));
+  const players = [jogador(grupo), jogador(individual, "Bento")];
+  const fechar = groupPhotos => pedido("/time/concluir", {
+    method: "POST", key: chave, body: { logo, players, groupPhotos }
+  });
+  await recusado(await fechar([token(16)]));
+  await recusado(await fechar(grupo));
+  await sucesso(await fechar([grupo]));
+  const [reg] = await listar();
+  const gravado = JSON.parse(await fs.readFile(path.join(dataDir, "homenagens", reg.id, "pedido.json"), "utf8"));
+  assert.deepEqual(gravado.photos.map(p => [p.id, p.group]), [[grupo, true], [individual, false]]);
+});
+
 test("uma foto coletiva gera um pedido privado e um ZIP completo, removível após a baixa", async t => {
   const { dataDir, clientes, chamadas, chave, grupo, pedido, enviar, carregar, concluir, admin, listar } = await iniciar(t);
   await carregar();

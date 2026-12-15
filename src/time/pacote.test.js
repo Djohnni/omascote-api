@@ -79,6 +79,7 @@ test("arquivos originais exatos, fila com homônimos e recortes sem o rosto vizi
   assert.ok(csv.startsWith("\uFEFF"));
   assert.match(csv, /"2";"César";"Jogadores\/002 - César.jpg";"Originais\/001.png"/);
   for (const p of elenco.players) {
+    assert.equal(p.source, "recorte");
     assert.ok(p.crop.height > 200);
     assert.ok(p.crop.top < 90);
     const img = sharp(zip.get(p.file));
@@ -92,12 +93,13 @@ test("arquivos originais exatos, fila com homônimos e recortes sem o rosto vizi
   }
 });
 
-test("auto-orientação EXIF e nome seguro no Windows e no Excel", async t => {
+test("foto coletiva com apenas um jogador mantido conserva o recorte orientado e o nome seguro", async t => {
   const { dir, saida, pedido } = await preparar(t);
   const orig = await amostra(240, 640, "red")
     .composite([{ input: await amostra(240, 320, "blue").png().toBuffer(), left: 0, top: 0 }])
     .withMetadata({ orientation: 6 }).jpeg().toBuffer();
   await fs.writeFile(path.join(dir, "grupo.jpg"), orig);
+  pedido.photos[0].group = true;
   const nome = '=1;"../../C:\\PRN<>*?|';
   pedido.players = [{ name: nome, photoId: "a", x: 0.8, y: 0.3, w: 0.2, h: 0.3 }];
   await gerarPacote(dir, pedido, saida);
@@ -107,12 +109,36 @@ test("auto-orientação EXIF e nome seguro no Windows e no Excel", async t => {
   assert.equal(photos[0].width, 640);
   assert.equal(photos[0].height, 240);
   assert.equal(players[0].name, nome);
+  assert.equal(players[0].source, "recorte");
   assert.match(players[0].file, /^Jogadores\/001 - 1 C PRN\.jpg$/);
   assert.equal(players[0].crop.left + players[0].crop.width, 640);
   const img = sharp(zip.get(players[0].file));
   assert.equal((await img.metadata()).orientation, undefined);
   assert.ok((await img.stats()).channels[2].mean > 250);
   assert.ok(zip.get("elenco.csv").toString().includes(';"\'=1;""'));
+});
+
+test("JPEG individual em Jogadores conserva todos os bytes, inclusive dimensões e orientação EXIF", async t => {
+  const { dir, saida, pedido } = await preparar(t);
+  const original = await amostra(480, 800, "#218e4e")
+    .withMetadata({ orientation: 6 }).jpeg({ quality: 87 }).toBuffer();
+  await fs.writeFile(path.join(dir, "grupo.jpg"), original);
+  pedido.players = [pedido.players[0]];
+  await gerarPacote(dir, pedido, saida);
+  const zip = await entradas(saida);
+  const { players } = JSON.parse(zip.get("elenco.json"));
+  assert.equal(players.length, 1);
+  const [p] = players;
+  assert.equal(p.source, "original");
+  assert.equal(p.crop, null);
+  assert.equal(p.file, "Jogadores/001 - César.jpg");
+  assert.equal(p.original, "Originais/001.jpg");
+  assert.deepEqual(zip.get(p.original), original);
+  assert.deepEqual(zip.get(p.file), original);
+  const meta = await sharp(zip.get(p.file)).metadata();
+  assert.equal(meta.width, 480);
+  assert.equal(meta.height, 800);
+  assert.equal(meta.orientation, 6);
 });
 
 test("100 jogadores em uma única imagem e limite na fila", async t => {
@@ -145,16 +171,59 @@ test("nenhum ZIP incompleto em erros de caminho, coordenadas, referência ou gra
   assert.deepEqual(await fs.readdir(temp), ["pedido"]);
 });
 
-test("WebP e AVIF preservados, coordenadas de fotos distintas e ordem estável", async t => {
-  const { dir, saida, pedido } = await preparar(t);
+test("originais individuais em AVIF, PNG e WebP mantêm o formato verdadeiro e a ordem da fila", async t => {
+  const { dir, saida, pedido, foto } = await preparar(t);
   await amostra(100, 140, "green").webp().toFile(path.join(dir, "logo.webp"));
-  await amostra(320, 240, "blue").avif().toFile(path.join(dir, "atleta.avif"));
+  const avif = await amostra(320, 240, "blue").avif().toBuffer();
+  const webp = await amostra(300, 240, "orange").webp().toBuffer();
+  await fs.writeFile(path.join(dir, "atleta.avif"), avif);
+  await fs.writeFile(path.join(dir, "foto-sem-extensao"), webp);
   pedido.logo.file = "logo.webp";
-  pedido.photos.push({ id: "b", file: "atleta.avif" });
+  pedido.photos.push({ id: "b", file: "atleta.avif" }, { id: "c", file: "foto-sem-extensao", group: false });
   pedido.players[0].photoId = "b";
+  pedido.players.push({ ...pedido.players[0], name: "Vitória", photoId: "c" });
   await gerarPacote(dir, pedido, saida);
   const zip = await entradas(saida);
   assert.ok(zip.has("Escudo.webp"));
-  assert.deepEqual(zip.get("Originais/002.avif"), await fs.readFile(path.join(dir, "atleta.avif")));
-  assert.deepEqual(JSON.parse(zip.get("elenco.json")).players.map(p => p.original), ["Originais/002.avif", "Originais/001.png"]);
+  const { players } = JSON.parse(zip.get("elenco.json"));
+  assert.deepEqual(players.map(p => p.original), ["Originais/002.avif", "Originais/001.png", "Originais/003.webp"]);
+  assert.deepEqual(players.map(p => p.file), [
+    "Jogadores/001 - César.avif", "Jogadores/002 - César.png", "Jogadores/003 - Vitória.webp"
+  ]);
+  const csv = zip.get("elenco.csv").toString();
+  for (const [i, original] of [avif, foto, webp].entries()) {
+    const p = players[i];
+    assert.equal(p.source, "original");
+    assert.equal(p.crop, null);
+    assert.deepEqual(zip.get(p.original), original);
+    assert.deepEqual(zip.get(p.file), original);
+    assert.ok(csv.includes(p.file));
+  }
+});
+
+test("pedido misto intercala recortes da foto compartilhada com a foto individual intacta", async t => {
+  const { dir, saida, pedido, foto } = await preparar(t);
+  const individual = await amostra(360, 600, "gold").webp().toBuffer();
+  await fs.writeFile(path.join(dir, "individual"), individual);
+  pedido.photos.push({ id: "b", file: "individual" });
+  pedido.players.splice(1, 0, { ...pedido.players[0], name: "Luan", photoId: "b" });
+  await gerarPacote(dir, pedido, saida);
+  const zip = await entradas(saida);
+  const { players } = JSON.parse(zip.get("elenco.json"));
+  assert.deepEqual(players.map(p => p.source), ["recorte", "original", "recorte"]);
+  assert.deepEqual(players.map(p => p.file), [
+    "Jogadores/001 - César.jpg", "Jogadores/002 - Luan.webp", "Jogadores/003 - César.jpg"
+  ]);
+  assert.deepEqual(zip.get("Originais/001.png"), foto);
+  assert.deepEqual(zip.get("Originais/002.webp"), individual);
+  assert.equal(players[1].crop, null);
+  assert.deepEqual(zip.get(players[1].file), individual);
+  for (const p of [players[0], players[2]]) {
+    assert.equal(p.original, "Originais/001.png");
+    const meta = await sharp(zip.get(p.file)).metadata();
+    assert.equal(meta.format, "jpeg");
+    assert.equal(meta.width, p.crop.width);
+    assert.equal(meta.height, p.crop.height);
+    assert.ok(meta.width < 600 && meta.height < 400);
+  }
 });

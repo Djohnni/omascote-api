@@ -185,7 +185,12 @@ function createTimeRouter({dataDir, auth, authOpcional, isAdmin, readCustomers, 
     const anterior=await ler(meta(id));
     if(anterior) return res.json({ok:true,code:anterior.code});
     const players=elenco(req.body), logo={file:req.body.logo};
-    const photos=[...new Set(players.map(p=>p.photoId))].map(file=>({file,id:file}));
+    const grupos=req.body.groupPhotos ?? [];
+    exigir(Array.isArray(grupos) && grupos.length<=100 &&
+      grupos.every(id=>players.some(j=>j.photoId===id)),400,"Confira as fotos coletivas.");
+    const photos=[...new Set(players.map(p=>p.photoId))].map(file=>({
+      file,id:file,group:grupos.includes(file)||players.filter(j=>j.photoId===file).length>1
+    }));
     const ativos=new Set([logo.file,...photos.map(p=>p.file)]);
     const arquivos=await fs.readdir(root(id)).catch(()=>[]);
     exigir([...ativos].every(f=>arquivos.includes(f)),409,"Faltam fotos. Toque em enviar novamente.");

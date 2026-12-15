@@ -24,8 +24,8 @@ function campoCSV(valor) {
 }
 
 function montarCSV(jogadores) {
-  const linhas = [["Ordem", "Nome", "Recorte", "Foto original"]];
-  for (const p of jogadores) linhas.push([p.order, p.name, p.file, p.original]);
+  const linhas = [["Ordem", "Nome", "Foto para a arte", "Foto original", "Referência"]];
+  for (const p of jogadores) linhas.push([p.order, p.name, p.file, p.original, p.source === "original" ? "Foto inteira" : "Recorte do grupo"]);
   return "\uFEFF" + linhas.map(linha => linha.map(campoCSV).join(";")).join("\r\n") + "\r\n";
 }
 
@@ -49,13 +49,16 @@ async function abrirImagem(raiz, arquivo, destino) {
   return { origem, ext, width, height };
 }
 
-function recorte(atleta, vizinhos, foto) {
+function validarRosto(atleta) {
   const { x, y, w, h } = atleta;
   if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0 ||
       x < 0 || y < 0 || x >= 1 || y >= 1 || x + w > 1.000001 || y + h > 1.000001) {
     throw new Error("coordenadas_invalidas");
   }
+}
 
+function recorte(atleta, vizinhos, foto) {
+  const { x, y, w, h } = atleta;
   // Margens para cabelo e ombros. Se outro rosto entrar no retrato, limitar
   // pelo espaço entre as duas faces no eixo onde elas estão mais separadas.
   let l = x - w * 0.52, r = x + 1.52 * w;
@@ -86,13 +89,16 @@ async function preparar(raiz, pedido, destino) {
       !Array.isArray(photos) || !photos.length) throw new Error("elenco_invalido");
   const escudo = await abrirImagem(raiz, logo.file, destino);
   const arquivos = new Map();
-  const dados = { version: 1, id, createdAt, logo: { file: "Escudo." + escudo.ext }, photos: [], players: [] };
+  const dados = { version: 2, id, createdAt, logo: { file: "Escudo." + escudo.ext }, photos: [], players: [] };
   for (const foto of photos) {
     if (foto.id == null || arquivos.has(foto.id)) throw new Error("foto_invalida");
     const imagem = await abrirImagem(raiz, foto.file, destino);
     const file = "Originais/" + numero(arquivos.size + 1) + "." + imagem.ext;
-    dados.photos.push({ id: foto.id, file, width: imagem.width, height: imagem.height });
-    arquivos.set(foto.id, { ...imagem, file, jogadores: [] });
+    const rostos = players.filter(p => p.photoId === foto.id);
+    // Uma foto coletiva continua coletiva mesmo se o cliente só quiser um dos atletas.
+    const group = foto.group === true || rostos.length > 1;
+    dados.photos.push({ id: foto.id, file, width: imagem.width, height: imagem.height, group });
+    arquivos.set(foto.id, { ...imagem, file, group, rostos, jogadores: [] });
   }
   for (const p of players) {
     const { photoId, x, y, w, h } = p;
@@ -100,9 +106,11 @@ async function preparar(raiz, pedido, destino) {
     if (!foto || typeof p.name !== "string" || !p.name.trim()) throw new Error("jogador_invalido");
     const order = dados.players.length + 1;
     const name = p.name.trim();
-    const file = "Jogadores/" + numero(order) + " - " + nomeArquivo(name) + ".jpg";
-    const crop = recorte(p, players.filter(v => v.photoId === photoId), foto);
-    const jogador = { order, name, file, photoId, original: foto.file, x, y, w, h, crop };
+    validarRosto(p);
+    const file = "Jogadores/" + numero(order) + " - " + nomeArquivo(name) + "." + (foto.group ? "jpg" : foto.ext);
+    const crop = foto.group ? recorte(p, foto.rostos, foto) : null;
+    const source = foto.group ? "recorte" : "original";
+    const jogador = { order, name, file, source, photoId, original: foto.file, x, y, w, h, crop };
     dados.players.push(jogador);
     foto.jogadores.push(jogador);
   }
@@ -111,6 +119,11 @@ async function preparar(raiz, pedido, destino) {
 
 async function anexarFoto(foto, anexar) {
   await anexar(fs.createReadStream(foto.origem), foto.file);
+  // A arte individual usa o arquivo recebido, sem reamostrar ou recomprimir a foto.
+  if (!foto.group) {
+    if (foto.jogadores.length) await anexar(fs.createReadStream(foto.origem), foto.jogadores[0].file);
+    return;
+  }
   // Decodificar a foto coletiva apenas uma vez. Para arquivos muito grandes,
   // deixar o libvips ler o trecho necessário sem manter outro bitmap em JS.
   let pixels;
