@@ -8,7 +8,7 @@ const express = require("express");
 const multer = require("multer");
 const sharp = require("sharp");
 const { gerarPacote } = require("./pacote");
-const { revisar, motivoValido } = require("./revisao");
+const { revisar, motivoValido, chaveTime } = require("./revisao");
 
 const MB = 1024 ** 2;
 const HORA = 3600000;
@@ -105,7 +105,7 @@ function createTimeRouter({dataDir, auth, authOpcional, isAdmin, readCustomers, 
     res.set({"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer"});
     next();
   });
-  router.get("/sistema/status",(req,res)=>res.json({ok:true, revisao:Boolean(process.env.OPENAI_API_KEY)}));
+  router.get("/sistema/status",(req,res)=>res.json({ok:true, revisao:Boolean(chaveTime())}));
   function sessao(req,res,next) {
     const chave=req.get("X-Time-Key");
     exigir(chave && ID.test(chave),400,"Reabra a página de envio.");

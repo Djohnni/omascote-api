@@ -19,8 +19,15 @@ function motivoValido(motivo, score) {
     (motivo === "incerto" && Number.isFinite(score) && score >= 0 && score < .65);
 }
 
+// A homenagem faz parte do fluxo de jogadores e escudos. A configuração de
+// atendimento do site fica independente. Cada análise usa apenas um projeto.
+function chaveTime(env = process.env) {
+  return env.OMASCOTE_TIME_OPENAI_API_KEY?.trim() ||
+    env.PLAYER_CREST_OPENAI_API_KEY?.trim() || env.OPENAI_API_KEY?.trim();
+}
+
 // Recebe só uma prévia reduzida. Os arquivos de produção seguem outra rota.
-async function revisar(buffer, motivo, { apiKey = process.env.OPENAI_API_KEY, request = fetch } = {}) {
+async function revisar(buffer, motivo, { apiKey = chaveTime(), request = fetch } = {}) {
   if (!apiKey || !buffer?.length) return null;
   const grupo = motivo === "ausente";
   const max = grupo ? 1280 : 384;
@@ -72,4 +79,4 @@ async function revisar(buffer, motivo, { apiKey = process.env.OPENAI_API_KEY, re
   };
 }
 
-module.exports = { motivoValido, revisar };
+module.exports = { motivoValido, revisar, chaveTime };

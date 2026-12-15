@@ -10,7 +10,15 @@ const { setTimeout: esperar } = require("node:timers/promises");
 const express = require("express");
 const sharp = require("sharp");
 const { createTimeRouter } = require("./rotas");
-const { revisar } = require("./revisao");
+const { revisar, chaveTime } = require("./revisao");
+
+test("a revisão usa o projeto de jogadores ou a configuração específica das homenagens", () => {
+  const env = { OPENAI_API_KEY: " geral ", PLAYER_CREST_OPENAI_API_KEY: " jogadores " };
+  assert.equal(chaveTime(env), "jogadores");
+  assert.equal(chaveTime({ ...env, OMASCOTE_TIME_OPENAI_API_KEY: " equipe " }), "equipe");
+  assert.equal(chaveTime({ ...env, PLAYER_CREST_OPENAI_API_KEY: " " }), "geral");
+  assert.equal(chaveTime({}), undefined);
+});
 
 if (process.platform === "win32") sharp.cache(false);
 const token = bytes => randomBytes(bytes).toString("hex");
