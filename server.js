@@ -380,6 +380,12 @@ app.use("/auth/browser-handoff", (req, res, next) => {
   });
 });
 
+// Homenagens têm recebimento próprio. Não geram cobranças ou tarefas do bot.
+app.use("/time", require("./src/time/rotas").createTimeRouter({
+  dataDir: DATA_DIR, auth, authOpcional, isAdmin: isBotAdmin, readCustomers: readClientes,
+  ip: req => visitorClientIp(req, radarConfig) || resolveClientIp(req, radarConfig)
+}));
+
 const generalJsonParser = express.json({ limit: "50mb" });
 app.use((req, res, next) => {
   if (

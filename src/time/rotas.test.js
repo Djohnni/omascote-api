@@ -1,0 +1,269 @@
+"use strict";
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { randomBytes } = require("node:crypto");
+const { once } = require("node:events");
+const fs = require("node:fs/promises");
+const path = require("node:path");
+const { setTimeout: esperar } = require("node:timers/promises");
+const express = require("express");
+const sharp = require("sharp");
+const { createTimeRouter } = require("./rotas");
+const { revisar } = require("./revisao");
+
+if (process.platform === "win32") sharp.cache(false);
+const token = bytes => randomBytes(bytes).toString("hex");
+const foto = (width, height, background) => sharp({ create: { width, height, channels: 3, background } });
+const jogador = (photoId, name = "César") => ({ photoId, name, x: 0.2, y: 0.3, w: 0.15, h: 0.24 });
+
+async function sucesso(resposta) {
+  const dados = await resposta.json();
+  assert.ok(resposta.ok && dados.ok, resposta.status + " " + JSON.stringify(dados));
+  return dados;
+}
+
+async function recusado(resposta) {
+  assert.ok(resposta.status >= 400 && resposta.status < 500, "HTTP " + resposta.status);
+  const dados = await resposta.json();
+  assert.equal(dados.ok, false);
+  assert.ok(dados.error);
+}
+
+async function iniciar(t) {
+  const dataDir = await fs.mkdtemp(path.join(__dirname, ".teste-rotas-"));
+  const clientes = { admin: { ativo: true }, cliente: { ativo: true, senha_hash: "DADO_PRIVADO" } };
+  function authOpcional(req, res, next) {
+    const usuario = req.get("Authorization")?.replace(/^Bearer /, "");
+    req.user = Object.hasOwn(clientes, usuario) ? { whatsapp: usuario } : null;
+    next();
+  }
+  function auth(req, res, next) {
+    authOpcional(req, res, () => {
+      if (!req.user) return res.status(401).json({ ok: false, error: "Sem token" });
+      next();
+    });
+  }
+  const chamadas = [];
+  const app = express();
+  app.use(express.json());
+  app.use("/time", createTimeRouter({
+    dataDir, auth, authOpcional, isAdmin: req => req.user?.whatsapp === "admin",
+    readCustomers: () => clientes, ip: () => "127.0.0.1",
+    avaliar: async (buffer, motivo) => {
+      chamadas.push({ buffer, motivo });
+      return { resultado: "rosto", rostos: [] };
+    }
+  }));
+  const server = app.listen(0, "127.0.0.1");
+  t.after(async () => {
+    const fechado = new Promise(resolve => server.close(resolve));
+    server.closeAllConnections();
+    await fechado;
+    assert.equal(path.dirname(dataDir), __dirname);
+    assert.ok(path.basename(dataDir).startsWith(".teste-rotas-"));
+    await fs.rm(dataDir, { recursive: true, force: true, maxRetries: 3 });
+  });
+  await once(server, "listening");
+  const origem = "http://127.0.0.1:" + server.address().port;
+  const chave = token(32), logo = token(16), grupo = token(16);
+  const jpg = await foto(960, 640, "#244698").jpeg().toBuffer();
+  const png = await foto(300, 300, "#259824").png().toBuffer();
+
+  function pedido(url, { key, user, method = "GET", body } = {}) {
+    assert.ok(url.startsWith("/time/"), url);
+    const headers = {};
+    if (key) headers["x-time-key"] = key;
+    if (user) headers.Authorization = "Bearer " + user;
+    if (body && !(body instanceof FormData)) {
+      headers["content-type"] = "application/json";
+      body = JSON.stringify(body);
+    }
+    return fetch(origem + url, {
+      method, headers, body, redirect: "manual", signal: AbortSignal.timeout(10000)
+    });
+  }
+  function enviar(id, imagem = jpg, key = chave) {
+    const body = new FormData();
+    const escudo = id === logo;
+    body.append("arquivo", new Blob([imagem], { type: escudo ? "image/png" : "image/jpeg" }),
+      escudo ? "escudo.png" : "foto.jpg");
+    return pedido("/time/arquivo/" + id, { key, method: "POST", body });
+  }
+  async function carregar() {
+    await sucesso(await enviar(logo, png));
+    await sucesso(await enviar(grupo));
+  }
+  const concluir = (players, key = chave, escudo = logo) =>
+    pedido("/time/concluir", { method: "POST", key, body: { logo: escudo, players } });
+  const admin = (url, method = "GET", user = "admin") =>
+    pedido("/time/admin/" + url, { method, user });
+  async function listar() {
+    return (await sucesso(await admin("pedidos"))).pedidos;
+  }
+  return { dataDir, clientes, chamadas, chave, grupo, logo, pedido, enviar, carregar, concluir, admin, listar };
+}
+
+test("uma foto coletiva gera um pedido privado e um ZIP completo, removível após a baixa", async t => {
+  const { dataDir, clientes, chamadas, chave, grupo, pedido, enviar, carregar, concluir, admin, listar } = await iniciar(t);
+  await carregar();
+  await sucesso(await enviar(grupo));
+  const players = [jogador(grupo), { ...jogador(grupo, "Luan"), x: 0.65 }];
+  const resposta = await sucesso(await concluir(players));
+  assert.ok(resposta.code);
+  assert.equal((await sucesso(await concluir(players))).code, resposta.code);
+  assert.equal(chamadas.length, 0);
+  assert.equal((await admin("pedidos", "GET", null)).status, 401);
+  assert.equal((await admin("pedidos", "GET", "cliente")).status, 403);
+  clientes.admin.ativo = false;
+  assert.equal((await admin("pedidos")).status, 403);
+  clientes.admin.ativo = true;
+  const lista = await listar();
+  assert.equal(lista.length, 1);
+  const [registro] = lista;
+  assert.equal(registro.code, resposta.code);
+  assert.equal(registro.players, 2);
+  assert.equal(registro.photos, 1);
+  assert.ok(!registro.downloadedAt);
+  assert.match(String(registro.firstNames), /César/);
+  const detalhes = JSON.stringify(lista);
+  for (const privado of [chave, "DADO_PRIVADO", path.basename(dataDir)]) {
+    assert.ok(!detalhes.includes(privado));
+  }
+  const id = registro.id;
+  const iniciarDownload = () => admin(id + "/download", "POST");
+  assert.equal((await admin(id + "/download", "POST", "cliente")).status, 403);
+  assert.equal((await admin(id, "DELETE", "cliente")).status, 403);
+  await recusado(await admin(id, "DELETE"));
+  let arquivo = await sucesso(await iniciarDownload());
+  for (let i = 0; i < 5 && arquivo.status === "preparing"; i++) {
+    await esperar(2000);
+    arquivo = await sucesso(await iniciarDownload());
+  }
+  assert.equal(arquivo.status, "ready");
+  assert.match(arquivo.url, /^\/time\/baixar\/.+/);
+  assert.ok(!arquivo.url.includes(chave));
+  await recusado(await admin(id, "DELETE"));
+  const baixa = await pedido(arquivo.url);
+  assert.equal(baixa.status, 200);
+  assert.match(baixa.headers.get("content-disposition"), /attachment/i);
+  assert.match(baixa.headers.get("cache-control"), /no-store/i);
+  const zip = Buffer.from(await baixa.arrayBuffer());
+  assert.equal(zip.readUInt32LE(0), 0x04034b50);
+  assert.equal((await pedido(arquivo.url)).status, 404);
+  for (const arquivo of ["elenco.csv", "elenco.json", "Escudo.png", "Originais/001.jpg",
+    "Jogadores/001 - César.jpg", "Jogadores/002 - Luan.jpg"]) assert.ok(zip.includes(arquivo), arquivo);
+  assert.ok(!zip.includes(chave));
+  let [final] = await listar();
+  for (let i = 0; i < 20 && !final.downloadedAt; i++) {
+    await esperar(50);
+    [final] = await listar();
+  }
+  assert.ok(final.downloadedAt);
+  const reserva = await sucesso(await iniciarDownload());
+  await sucesso(await admin(id, "DELETE"));
+  assert.deepEqual(await listar(), []);
+  assert.equal((await pedido(reserva.url)).status, 404);
+});
+
+test("cada envio usa sua própria chave, exige imagens válidas e valida os dados da fila", async t => {
+  const { enviar, carregar, concluir, grupo, logo, listar, chamadas } = await iniciar(t);
+  await recusado(await enviar(grupo, undefined, ""));
+  await recusado(await enviar(grupo, undefined, "invalida"));
+  await recusado(await enviar("invalido"));
+  await recusado(await enviar(token(16), Buffer.from("arquivo de texto")));
+  await carregar();
+  const p = jogador(grupo);
+  const outraChave = token(32);
+  const outraFoto = token(16);
+  await sucesso(await enviar(outraFoto, undefined, outraChave));
+  await recusado(await concluir([p], outraChave, logo));
+  await recusado(await concluir([jogador(outraFoto)]));
+  await recusado(await concluir([p], undefined, token(16)));
+  for (const invalido of [[], [{ ...p, name: "  " }], [{ ...p, x: -0.01 }],
+    [{ ...p, w: 0 }], [{ ...p, y: 0.99 }], [{ ...p, h: null }],
+    [{ ...p, x: 1, w: 0.0000001 }], [{ ...p, y: 1, h: 0.0000001 }]]) {
+    await recusado(await concluir(invalido));
+  }
+  assert.deepEqual(await listar(), []);
+  assert.equal(chamadas.length, 0);
+});
+
+test("uma fila com 100 fotos individuais aceita envios consecutivos sem perder o recibo", async t => {
+  const { carregar, enviar, grupo, concluir, listar, chamadas } = await iniciar(t);
+  await carregar();
+  const fila = [jogador(grupo)];
+  for (let i = 1; i < 100; i++) {
+    const fotoId = token(16);
+    await sucesso(await enviar(fotoId));
+    fila.push(jogador(fotoId, "Atleta " + (i + 1)));
+  }
+  await sucesso(await concluir(fila));
+  const [pedido] = await listar();
+  assert.equal(pedido.players, 100);
+  assert.equal(pedido.photos, 100);
+  assert.equal(chamadas.length, 0);
+});
+
+test("o teto de cem é aplicado aos rostos da fila em vez de contar arquivos", async t => {
+  const { grupo, carregar, concluir, listar } = await iniciar(t);
+  await carregar();
+  const fila = Array.from({ length: 100 }, (_, i) => ({
+    name: "Atleta " + (i + 1), photoId: grupo,
+    x: (i % 10) / 10, y: Math.floor(i / 10) / 10, w: 0.07, h: 0.07
+  }));
+  await recusado(await concluir([...fila, jogador(grupo)]));
+  assert.deepEqual(await listar(), []);
+  await sucesso(await concluir(fila));
+  const [pedido] = await listar();
+  assert.equal(pedido.players, 100);
+  assert.equal(pedido.photos, 1);
+});
+
+test("uma classificação segura ou um motivo desconhecido nunca aciona a avaliação externa", async t => {
+  const { chamadas, chave, pedido } = await iniciar(t);
+  const jpeg = await foto(192, 192, "#7da287").jpeg().toBuffer();
+  function avaliar(motivo, score) {
+    const body = new FormData();
+    body.append("motivo", motivo);
+    body.append("score", String(score));
+    body.append("arquivo", new Blob([jpeg], { type: "image/jpeg" }), "recorte.jpg");
+    return pedido("/time/revisar", { key: chave, method: "POST", body });
+  }
+  for (const par of [["incerto", 0.65], ["incerto", 0.99], ["livre", 0.12], ["incerto", -1]]) {
+    const res = await avaliar(...par);
+    assert.ok(res.status < 500);
+    await res.arrayBuffer();
+  }
+  assert.equal(chamadas.length, 0);
+  await sucesso(await avaliar("incerto", 0.55));
+  assert.equal(chamadas.length, 1);
+  assert.equal(chamadas[0].motivo, "incerto");
+  assert.equal((await sharp(chamadas[0].buffer).metadata()).format, "jpeg");
+});
+
+test("revisão usa somente uma imagem reduzida, sem EXIF, e descarta coordenadas inválidas", async () => {
+  const jpg = await foto(1600, 960, "#ed872d").jpeg().withMetadata().toBuffer();
+  let chamada;
+  const resposta = { resultado: "rosto", rostos: [
+    { x: 0.1, y: 0.5, w: 0.1, h: 0.1 }, { x: 1.1, y: 0, w: 0.2, h: 0.3 },
+    { x: 0.1, y: 0.3, w: -0.1, h: 0.1 }, { x: 0.2, y: 0.3, w: 0.1, h: 0.9 }
+  ] };
+  const request = async (url, options) => {
+    assert.match(url, /\/v1\/responses$/);
+    chamada = JSON.parse(options.body);
+    const content = [{ type: "output_text", text: JSON.stringify(resposta) }];
+    return { ok: true, json: async () => ({ output: [{ content }] }) };
+  };
+  for (const [motivo, max] of [["ausente", 1280], ["incerto", 384]]) {
+    const resultado = await revisar(jpg, motivo, { apiKey: "teste", request });
+    assert.equal(chamada.store, false);
+    const imagens = chamada.input.flatMap(i => i.content).filter(i => i.type === "input_image");
+    assert.equal(imagens.length, 1);
+    const meta = await sharp(Buffer.from(imagens[0].image_url.split(",")[1], "base64")).metadata();
+    assert.ok(meta.width <= max && meta.height <= max);
+    assert.equal(meta.exif, undefined);
+    assert.deepEqual(resultado.rostos, motivo === "ausente" ? [resposta.rostos[0]] : []);
+  }
+  assert.equal(await revisar(jpg, "ausente", { apiKey: "", request }), null);
+});
