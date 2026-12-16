@@ -251,6 +251,8 @@ test("uma foto coletiva gera um pedido privado e um ZIP completo, removível ap�
   assert.match(baixa.headers.get("cache-control"), /no-store/i);
   const zip = Buffer.from(await baixa.arrayBuffer());
   assert.equal(zip.readUInt32LE(0), 0x04034b50);
+  assert.ok(!zip.includes("Camiseta/"));
+  assert.ok(!Object.hasOwn(JSON.parse(await fs.readFile(path.join(dataDir, "homenagens", id, "pedido.json"), "utf8")), "shirt"));
   assert.equal((await pedido(arquivo.url)).status, 404);
   for (const arquivo of ["elenco.csv", "elenco.json", "Escudo.png", "Originais/001.jpg",
     "Jogadores/001 - César.jpg", "Jogadores/002 - Luan.jpg"]) assert.ok(zip.includes(arquivo), arquivo);
@@ -330,6 +332,31 @@ test("sete patrocinadores com e sem logo acompanham o elenco, na ordem, com reci
   assert.equal(chamadas.length, 0);
 });
 
+test("concluir guarda logo sem nome e nome sem logo, mantendo ordem e recibo", async t => {
+  const { dataDir, carregar, enviar, grupo, logo, pedido, chave, listar, admin } = await iniciar(t);
+  await carregar();
+  const marcas = [token(16), token(16), token(16)];
+  for (const id of marcas) await sucesso(await enviar(id));
+  const sponsors = [
+    { file: marcas[0] }, { name: "   ", file: marcas[1] },
+    { name: "", file: marcas[2] }, { name: "  Mercado  " }
+  ];
+  const recibo = await sucesso(await pedido("/time/concluir", {
+    method: "POST", key: chave, body: { logo, players: [jogador(grupo)], sponsors }
+  }));
+  assert.equal(recibo.sponsors, 4);
+  const [registro] = await listar();
+  assert.equal(registro.sponsors, 4);
+  const caminho = path.join(dataDir, "homenagens", registro.id, "pedido.json");
+  assert.deepEqual(JSON.parse(await fs.readFile(caminho, "utf8")).sponsors, [
+    ...marcas.map(file => ({ name: "", file })), { name: "Mercado", file: "" }
+  ]);
+  const download = await sucesso(await admin(registro.id + "/download", "POST"));
+  const zip = Buffer.from(await (await pedido(download.url)).arrayBuffer());
+  for (const posicao of ["001", "002", "003"]) assert.ok(zip.includes("Patrocinadores/" + posicao + ".jpg"));
+  assert.ok(!zip.includes("Patrocinadores/004."));
+});
+
 test("recusa patrocinadores inválidos, arquivos repetidos ou de outro envio e permite corrigir", async t => {
   const { carregar, enviar, grupo, logo, pedido, chave, listar, chamadas } = await iniciar(t);
   await carregar();
@@ -341,6 +368,9 @@ test("recusa patrocinadores inválidos, arquivos repetidos ou de outro envio e p
   });
   for (const invalido of [
     null, {}, "teste", [null], [false], [{}], [{name:12}], [{name:"  "}],
+    [{file:""}], [{name:" ",file:""}], [{name:12,file}], [{name:null,file}], [{name:[],file}],
+    [{name:"a".repeat(81),file}], [{name:"A\u0000B",file}], [{file:null}], [{file:"../foto"}],
+    [{file:logo}], [{file:grupo}], [{file},{file}], [{file:externo}], [{file:token(16)}],
     [{name:"a".repeat(81)}], [{name:"A\u202eB"}], [{name:"A\u0000B"}], [{name:"A\ud800"}],
     [{name,file:null}], [{name,file:[file]}], [{name,file:"../foto"}], [{name,file:logo}],
     [{name,file:grupo}], [{name,file},{name:"Outra",file}], [{name,file:externo}],
@@ -352,7 +382,46 @@ test("recusa patrocinadores inválidos, arquivos repetidos ou de outro envio e p
   assert.equal(chamadas.length, 0);
 });
 
-test("100 fotos individuais e 100 logos usam os limites independentes de atletas e marcas", async t => {
+test("camiseta opcional tem envio exclusivo, fica no pedido e no ZIP, separada do elenco e das marcas", async t => {
+  const { dataDir, carregar, enviar, grupo, logo, pedido, chave, listar, admin, chamadas } = await iniciar(t);
+  const status = await sucesso(await pedido("/time/sistema/status"));
+  assert.equal(status.shirt, true);
+  assert.equal(status.sponsorNameOptional, true);
+  await carregar();
+  const camisa = token(16), marca = token(16), externa = token(16), substituida = token(16);
+  const imagem = await foto(180, 220, "red").webp().toBuffer();
+  await sucesso(await enviar(camisa, imagem));
+  await sucesso(await enviar(marca));
+  await sucesso(await enviar(substituida));
+  await sucesso(await enviar(externa, imagem, token(32)));
+  const fechar = shirt => pedido("/time/concluir", {
+    method: "POST", key: chave, body: { logo, players: [jogador(grupo)], sponsors: [{ file: marca }], shirt }
+  });
+  for (const invalida of [null, "", 1, false, [camisa], { file: camisa }, "../camisa", "a".repeat(33),
+    logo, grupo, marca, externa, token(16)]) await recusado(await fechar(invalida));
+  assert.deepEqual(await listar(), []);
+  const recibo = await sucesso(await fechar(camisa));
+  assert.deepEqual(await sucesso(await fechar(substituida)), recibo);
+  const [registro] = await listar();
+  assert.equal(registro.photos, 1);
+  assert.equal(registro.sponsors, 1);
+  assert.ok(!JSON.stringify(registro).includes(camisa));
+  const dir = path.join(dataDir, "homenagens", registro.id);
+  const salvo = JSON.parse(await fs.readFile(path.join(dir, "pedido.json"), "utf8"));
+  assert.deepEqual(salvo.shirt, { file: camisa });
+  assert.deepEqual(salvo.photos.map(p => p.file), [grupo]);
+  assert.deepEqual(salvo.sponsors, [{ name: "", file: marca }]);
+  assert.deepEqual(await fs.readFile(path.join(dir, camisa)), imagem);
+  assert.ok(!(await fs.readdir(dir)).includes(substituida));
+  const download = await sucesso(await admin(registro.id + "/download", "POST"));
+  const zip = Buffer.from(await (await pedido(download.url)).arrayBuffer());
+  assert.ok(zip.includes("Camiseta/camiseta.webp"));
+  assert.ok(zip.includes("Patrocinadores/001.jpg"));
+  assert.ok(!zip.includes(camisa));
+  assert.equal(chamadas.length, 0);
+});
+
+test("100 fotos individuais, 100 logos, escudo e camiseta cabem juntos sem alterar os limites", async t => {
   const { carregar, enviar, grupo, pedido, chave, logo, listar, chamadas } = await iniciar(t);
   await carregar();
   const fila = [jogador(grupo)];
@@ -364,8 +433,10 @@ test("100 fotos individuais e 100 logos usam os limites independentes de atletas
   const sponsors = Array.from({length:100}, (_,i)=>({ name:"Marca "+(i+1), file:token(16) }));
   const png = await foto(60, 30, "#559922").png().toBuffer();
   for (const {file} of sponsors) await sucesso(await enviar(file, png));
+  const shirt = token(16);
+  await sucesso(await enviar(shirt));
   const recibo = await sucesso(await pedido("/time/concluir", {
-    method:"POST",key:chave,body:{logo,players:fila,sponsors}
+    method:"POST",key:chave,body:{logo,players:fila,sponsors,shirt}
   }));
   const [registro] = await listar();
   assert.equal(registro.sponsors, 100);

@@ -3,6 +3,12 @@
 const sharp = require("sharp");
 const L = 256;
 
+// A camiseta do time usa um envio próprio, independente dos recortes individuais.
+function camisetaValida(file, logo, photos, sponsors) {
+  return typeof file === "string" && /^[0-9a-f]{32}$/.test(file) && file !== logo.file &&
+    !photos.some(f => f.file === file) && !sponsors.some(s => s.file === file);
+}
+
 // A ficha contém um retângulo normalizado na foto já orientada e uma
 // máscara de um bit por célula, linha a linha, bit menos significativo primeiro.
 function prepararUniforme(p, outros, foto) {
@@ -78,4 +84,4 @@ async function referencia(img, crop, mascara) {
   return sharp(data,{raw:{width,height,channels}}).jpeg(jpeg).toBuffer();
 }
 
-module.exports = {prepararUniforme, referencia};
+module.exports = {prepararUniforme, referencia, camisetaValida};

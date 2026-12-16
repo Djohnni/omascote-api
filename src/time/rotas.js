@@ -9,12 +9,13 @@ const express = require("express");
 const multer = require("multer");
 const sharp = require("sharp");
 const { gerarPacote } = require("./pacote");
+const { camisetaValida } = require("./uniformes");
 const { revisar, motivoValido, chaveTime } = require("./revisao");
 const { MAX_PATROCINADORES, PatrocinadoresInvalidos, validarPatrocinadores } = require("./patrocinadores");
 
 const MB = 1024 ** 2;
 const TAMANHO_IMAGEM = 25 * MB;
-const ARQUIVOS_BASE = 150; // Escudo, até 100 fotos e margem para substituições.
+const ARQUIVOS_BASE = 150; // Escudo, camiseta, até 100 fotos e margem para substituições.
 const HORA = 3600000;
 const HEX = /^[0-9a-f]{32}$/;
 const ID = /^[0-9a-f]{64}$/;
@@ -148,7 +149,9 @@ function createTimeRouter({dataDir, auth, authOpcional, isAdmin, readCustomers, 
     res.set({"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer"});
     next();
   });
-  router.get("/sistema/status",(req,res)=>res.json({ok:true, revisao:Boolean(chaveTime()), sponsors:true}));
+  router.get("/sistema/status",(req,res)=>res.json({
+    ok:true, revisao:Boolean(chaveTime()), sponsors:true, sponsorNameOptional:true, shirt:true
+  }));
   function sessao(req,res,next) {
     const chave=req.get("X-Time-Key");
     exigir(chave && ID.test(chave),400,"Reabra a página de envio.");
@@ -244,6 +247,11 @@ function createTimeRouter({dataDir, auth, authOpcional, isAdmin, readCustomers, 
     const sponsors = validarPatrocinadores({ sponsors:req.body.sponsors, logo, photos });
     const ativos=new Set([logo.file,...photos.map(p=>p.file)]);
     for (const {file} of sponsors) if (file) ativos.add(file);
+    const {shirt} = req.body;
+    if (shirt !== undefined) {
+      exigir(camisetaValida(shirt, logo, photos, sponsors), 400, "Confira a foto da camiseta do time.");
+      ativos.add(shirt);
+    }
     const arquivos=await fs.readdir(root(id)).catch(()=>[]);
     exigir([...ativos].every(f=>arquivos.includes(f)),409,"Faltam fotos. Toque em enviar novamente.");
     for(const f of arquivos) if(HEX.test(f)&& !ativos.has(f)) await fs.rm(arquivo(id,f),{force:true});
@@ -253,6 +261,7 @@ function createTimeRouter({dataDir, auth, authOpcional, isAdmin, readCustomers, 
       cliente: String(cliente?.nome_time || cliente?.nome || "").slice(0,80),players,logo,photos
     };
     if (sponsors.length) pedido.sponsors = sponsors;
+    if (shirt !== undefined) pedido.shirt = {file:shirt};
     // Publicar o pedido apenas após guardar as máscaras, sem sobrecarregar a listagem.
     if (masks.some(Boolean)) await salvar(mascaras(id), masks);
     else if (arquivos.includes("mascaras.json")) await fs.rm(mascaras(id), { force: true });

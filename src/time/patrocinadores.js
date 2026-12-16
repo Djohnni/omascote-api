@@ -13,11 +13,15 @@ function validarPatrocinadores({ sponsors = [], logo, photos }) {
   }
   const usados = new Set([logo.file, ...photos.map(p => p.file)]);
   return sponsors.map((item, i) => {
-    const name = typeof item?.name === "string" ? item.name.normalize("NFC").trim() : "";
-    if (!name || name.length > 80 || /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(name)) {
+    if (!item || typeof item !== "object" || Array.isArray(item) ||
+        (item.name !== undefined && typeof item.name !== "string")) {
       throw new PatrocinadoresInvalidos("Confira o nome do patrocinador " + (i + 1) + ".");
     }
+    const name = (item.name ?? "").normalize("NFC").trim();
     const file = item.file === undefined ? "" : item.file;
+    if ((!name && !file) || name.length > 80 || /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(name)) {
+      throw new PatrocinadoresInvalidos("Confira o nome do patrocinador " + (i + 1) + ".");
+    }
     if (file !== "") {
       if (typeof file !== "string" || !HEX.test(file) || usados.has(file)) {
         throw new PatrocinadoresInvalidos("Confira o logo do patrocinador " + (i + 1) + ".");

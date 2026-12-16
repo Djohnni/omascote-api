@@ -75,6 +75,7 @@ test("arquivos originais exatos, fila com homônimos e recortes sem o rosto vizi
   assert.equal(elenco.id, pedido.id);
   assert.equal(elenco.version, 3);
   assert.ok(!Object.hasOwn(elenco, "sponsors"));
+  assert.ok(!Object.hasOwn(elenco, "shirt"));
   assert.equal(elenco.createdAt, pedido.createdAt);
   assert.deepEqual(elenco.players.map(p => p.file), ["Jogadores/001 - César.jpg", "Jogadores/002 - César.jpg"]);
   const csv = zip.get("elenco.csv").toString();
@@ -95,6 +96,44 @@ test("arquivos originais exatos, fila com homônimos e recortes sem o rosto vizi
     const cor = (await img.stats()).channels;
     assert.ok(cor[p.order === 1 ? 2 : 0].mean > 252);
     assert.ok(cor[p.order === 1 ? 0 : 2].mean < 3);
+  }
+});
+
+test("camiseta preserva extensão real e bytes, inclusive transparência, sem virar referência de atleta", async t => {
+  const { dir, saida, pedido } = await preparar(t);
+  const file = "a".repeat(32);
+  pedido.shirt = { file };
+  const imagens = {
+    png: await sharp({ create: { width: 62, height: 80, channels: 4, background: "#12345688" } }).png().toBuffer(),
+    jpg: await amostra(80, 120, "red").jpeg().toBuffer(),
+    webp: await amostra(80, 120, "blue").webp().toBuffer(),
+    avif: await amostra(80, 120, "yellow").avif().toBuffer()
+  };
+  for (const [ext, bytes] of Object.entries(imagens)) {
+    await fs.writeFile(path.join(dir, file), bytes);
+    await gerarPacote(dir, pedido, saida);
+    const zip = await entradas(saida);
+    const dados = JSON.parse(zip.get("elenco.json"));
+    assert.equal(dados.shirt, "Camiseta/camiseta." + ext);
+    assert.deepEqual(zip.get(dados.shirt), bytes);
+    assert.equal(zip.size, 7);
+    assert.equal(dados.photos.length, 1);
+    assert.ok(!Object.hasOwn(dados, "sponsors"));
+    assert.ok(dados.players.every(p => !p.references.includes(dados.shirt)));
+    await fs.unlink(saida);
+  }
+});
+
+test("camiseta ausente no disco, inválida ou compartilhada com outro campo não cria ZIP parcial", async t => {
+  const { dir, saida, pedido, foto, logo } = await preparar(t);
+  const escudo = "a".repeat(32), grupo = "b".repeat(32), marca = "c".repeat(32);
+  for (const [id, bytes] of [[escudo, logo], [grupo, foto], [marca, logo]]) await fs.writeFile(path.join(dir, id), bytes);
+  pedido.logo.file = escudo;
+  pedido.photos[0].file = grupo;
+  pedido.sponsors = [{ file: marca }];
+  for (const file of ["../externo", "escudo", "f".repeat(32), escudo, grupo, marca]) {
+    await assert.rejects(gerarPacote(dir, { ...pedido, shirt: { file } }, saida));
+    await assert.rejects(fs.access(saida), { code: "ENOENT" });
   }
 });
 
@@ -125,6 +164,21 @@ test("sete patrocinadores preservam ordem, nomes, transparência e formato origi
   assert.equal(zip.size, 6 + logos.length);
   assert.deepEqual(dados.sponsors.filter(s=>s.file).map(s=>zip.get(s.file)), logos);
   assert.ok(!zip.get("elenco.csv").includes("Padaria"));
+});
+
+test("ZIP mantém o nome vazio no elenco e a logo original para patrocinadores sem nome", async t => {
+  const { dir, saida, pedido } = await preparar(t);
+  const logo = await amostra(230, 70, "green").png().toBuffer();
+  const ids = ["a", "b", "c"].map(c => c.repeat(32));
+  for (const id of ids) await fs.writeFile(path.join(dir, id), logo);
+  pedido.sponsors = [{ file: ids[0] }, { name: "", file: ids[1] }, { name: "   ", file: ids[2] }];
+  await gerarPacote(dir, pedido, saida);
+  const zip = await entradas(saida);
+  const { sponsors } = JSON.parse(zip.get("elenco.json"));
+  assert.deepEqual(sponsors, [1, 2, 3].map(order => ({
+    order, name: "", file: "Patrocinadores/00" + order + ".png"
+  })));
+  for (const { file } of sponsors) assert.deepEqual(zip.get(file), logo);
 });
 
 test("arquivo de patrocinador ausente ou indevido não cria pacote parcial", async t => {

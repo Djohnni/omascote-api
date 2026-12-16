@@ -7,7 +7,7 @@ const { once } = require("node:events");
 const { pipeline } = require("node:stream/promises");
 const { ZipArchive } = require("archiver");
 const sharp = require("sharp");
-const { prepararUniforme, referencia } = require("./uniformes");
+const { prepararUniforme, referencia, camisetaValida } = require("./uniformes");
 const { validarPatrocinadores } = require("./patrocinadores");
 
 const opcoes = { limitInputPixels: 60_000_000, failOn: "error" };
@@ -95,6 +95,13 @@ async function preparar(raiz, pedido, destino) {
   const escudo = await abrirImagem(raiz, logo.file, destino);
   const arquivos = new Map();
   const dados = { version: 3, id, createdAt, logo: { file: "Escudo." + escudo.ext }, photos: [], players: [] };
+  let camiseta;
+  if (pedido.shirt !== undefined) {
+    const file = pedido.shirt?.file;
+    if (!camisetaValida(file, logo, photos, sponsors)) throw new Error("camiseta_invalida");
+    camiseta = await abrirImagem(raiz, file, destino);
+    dados.shirt = "Camiseta/camiseta." + camiseta.ext;
+  }
   for (const foto of photos) {
     if (foto.id == null || arquivos.has(foto.id)) throw new Error("foto_invalida");
     const imagem = await abrirImagem(raiz, foto.file, destino);
@@ -141,7 +148,7 @@ async function preparar(raiz, pedido, destino) {
     }
     dados.sponsors.push({ order, name: sponsor.name, file });
   }
-  return { dados, escudo, arquivos, marcas };
+  return { dados, escudo, camiseta, arquivos, marcas };
 }
 
 async function anexarFoto(foto, anexar) {
@@ -170,7 +177,7 @@ async function anexarFoto(foto, anexar) {
 async function gerarPacote(dir, pedido, saida) {
   const raiz = await fs.promises.realpath(dir);
   const destino = typeof saida === "string" ? path.resolve(saida) : null;
-  const { dados, escudo, arquivos, marcas } = await preparar(raiz, pedido, destino);
+  const { dados, escudo, camiseta, arquivos, marcas } = await preparar(raiz, pedido, destino);
   const temporario = destino && destino + "." + randomUUID() + ".part";
   const zip = new ZipArchive({ store: true });
   const controle = new AbortController();
@@ -194,6 +201,7 @@ async function gerarPacote(dir, pedido, saida) {
 
   try {
     await anexar(fs.createReadStream(escudo.origem), dados.logo.file);
+    if (camiseta) await anexar(fs.createReadStream(camiseta.origem), dados.shirt);
     await anexar(JSON.stringify(dados, null, 2) + "\n", "elenco.json");
     await anexar(montarCSV(dados.players), "elenco.csv");
     for (const foto of arquivos.values()) await anexarFoto(foto, anexar);
