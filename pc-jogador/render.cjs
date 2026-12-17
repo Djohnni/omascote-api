@@ -1,5 +1,8 @@
 "use strict";
-const {createCanvas,loadImage,Path2D,}=require('@napi-rs/canvas');
+const {createCanvas,loadImage}=require('@napi-rs/canvas');
+const {prepareEmblem}=require('./emblem.cjs');
+const {intro}=require('./intro.cjs');
+let colors,paintIntro;
 const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:child_process'), {once}=require('node:events');
 let poster;const W=720,H=1280,seconds=8, audioHz=44100;const started=performance.now();
 const input=process.argv[2], output=process.argv[3];
@@ -30,9 +33,9 @@ function makeLight(stops,n=192){
  g.fillStyle=grad;g.fillRect(0,0,n,n);return sprite;
 }
 function prep(){
- halo=makeLight([[0,'#ffffff'],[.08,'#ddffbfdb'],[.26,'#87ff7999'],[.55,'#54ed5530'],[1,'#31f66b00']]);
- star=makeLight([[0,'#fff'],[.045,'#fff'],[.14,'#f4ffe8ee'],[.32,'#deffafa0'],[1,'#8dff6000']],96);
- ember=makeLight([[0,'#f9fff6'],[.2,'#cfff8ad9'],[.4,'#71fa4c85'],[1,'#2adc3900']],48);
+ halo=makeLight([[0,'#ffffff'],[.08,colors.pale+'db'],[.26,colors.light+'99'],[.55,colors.main+'30'],[1,colors.main+'00']]);
+ star=makeLight([[0,'#fff'],[.045,'#fff'],[.14,colors.pale+'ee'],[.32,colors.light+'a0'],[1,colors.main+'00']],96);
+ ember=makeLight([[0,colors.pale],[.2,colors.light+'d9'],[.4,colors.main+'85'],[1,colors.main+'00']],48);
  fog=layer(400,196);
  const f=fog.getContext('2d'), pixels=f.createImageData(400,196), noise=Float32Array.from({length:256*256},rand);
  function n(x,y) {
@@ -49,7 +52,7 @@ function prep(){
    }
    const r=Math.sqrt(((x-200)/200)**2+((y-98)/98)**2);
    const density=clamp((a-.31)*2.4)**1.6*(1-smooth(.26,1,r));
-   pixels.data.set([192,255,222,Math.round(255*density)],(y*400+x)*4);
+   pixels.data.set([...colors.mist,Math.round(255*density)],(y*400+x)*4);
  }
  f.putImageData(pixels,0,0);
  // Isolate metallic highlights once instead of inspecting pixels during playback.
@@ -86,7 +89,7 @@ function finale(g,t) {
  g.globalAlpha=1;g.globalCompositeOperation='source-over';
  g.save();
  g.drawImage(poster,0,0,w,h);
- g.fillStyle='rgba(0,12,9,'+(.12*dim+.035)+')';g.fillRect(0,0,w,h);
+ g.fillStyle='rgba(1,4,10,'+(.12*dim+.035)+')';g.fillRect(0,0,w,h);
  g.globalCompositeOperation='lighter';
  g.save();
  for(const side of [-1,1]){
@@ -128,8 +131,8 @@ function finale(g,t) {
    maskCtx.drawImage(metallic,0,0);
    maskCtx.globalCompositeOperation='source-in';
    const grad=maskCtx.createLinearGradient(lightX-166,0,lightX+160,98);
-   grad.addColorStop(0,'rgba(145,255,163,0)');grad.addColorStop(.38,'rgba(205,255,213,.46)');
-   grad.addColorStop(.5,'#fff');grad.addColorStop(.55,'rgba(232,255,226,.65)');grad.addColorStop(1,'rgba(199,255,204,0)');
+   grad.addColorStop(0,colors.light+'00');grad.addColorStop(.38,colors.pale+'75');
+   grad.addColorStop(.5,'#fff');grad.addColorStop(.55,colors.pale+'a6');grad.addColorStop(1,colors.light+'00');
    maskCtx.fillStyle=grad;maskCtx.fillRect(0,0,w,330);
    g.globalAlpha=.95;g.drawImage(masked,0,1180);
    glow(g,halo,lightX-40,1355,128,220,.22*bump(t,2.25,.47));
@@ -151,7 +154,7 @@ function finale(g,t) {
    }else{
      glow(g,ember,x,y,r*3.3,r*3.3,opacity*.79);
      g.globalAlpha=clamp(opacity*1.3);
-     g.fillStyle=el.color===1?'#fcffe4':'#b4ff7d';
+     g.fillStyle=el.color===1?colors.pale:colors.main;
      g.beginPath();g.ellipse(x,y,r*.43,r*(.65+el.z),.42*Math.cos(el.glint+a),0,tau);g.fill();
    }
  }
@@ -160,11 +163,7 @@ function finale(g,t) {
 
 
 
-let night,letters,crest,grain,roof;
-
-const outCubic=x=>1-Math.pow(1-clamp(x),3);
-const ramp=(x,a,b)=>outCubic((x-a)/(b-a));
-const neon='#aeff37';
+let roof;
 function grad(g,x,y,x1,y1,stops){
  const z=g.createLinearGradient(x,y,x1,y1);
  for(const [pos,c]of stops) z.addColorStop(pos,c);
@@ -177,21 +176,9 @@ function prepArt(){
    const a=y/466,tip=(x-109)/(9+a*99);
    const light=(1-a)**2*(.52+.22*Math.sin(tip*21)*a)*Math.exp(-3.22*tip*tip);
    const p=(y*218+x)*4;
-   arr.data[p]=201;arr.data[p+1]=255;arr.data[p+2]=207;arr.data[p+3]=Math.round(255*light);
+   arr.data[p]=colors.beam[0];arr.data[p+1]=colors.beam[1];arr.data[p+2]=colors.beam[2];arr.data[p+3]=Math.round(255*light);
  }
  bc.putImageData(arr,0,0);
- const noiseC=layer(216,384),ng=noiseC.getContext('2d');
- for(let i=0;i<12050;i++){
-  ng.fillStyle='rgba(222,255,225,'+(rand()*.19)+')';ng.fillRect(rand()*216,rand()*384,.8,1);
- }
- grain=noiseC;
- const stadium=layer(w,h),b=stadium.getContext('2d');
- b.fillStyle='#03110e';b.fillRect(0,0,w,h);
- b.fillStyle=grad(b,0,0,0,1400,[[0,'#030b08'],[.27,'#04100afc'],[.44,'#02110ab0'],[.72,'#051712d5'],[1,'#020705']]);b.fillRect(0,0,w,h);
- const atm=b.createRadialGradient(408,707,10,424,761,690);
- atm.addColorStop(0,'#55fc4a99');atm.addColorStop(.58,'#0663378a');atm.addColorStop(1,'#00000030');
- b.fillStyle=atm;b.fillRect(0,0,w,h);b.globalAlpha=.34;b.drawImage(grain,0,0,w,h);b.globalAlpha=1;
- night=stadium;
  roof=layer(300,160);const l=roof.getContext('2d');
  l.globalCompositeOperation='lighter';
  for(let j=0;j<2;j++)for(let i=0;i<6;i++){const x=58+i*37, y=50+j*41;glow(l,halo,x,y,60,60,.8);l.fillStyle='#fff';l.beginPath();l.arc(x,y,13,0,tau);l.fill()}
@@ -217,7 +204,7 @@ function glitter(g,t,alpha,sideOnly=false){
   if(s.close){glow(g,ember,x,y,34,38,f*.5);continue;}
   g.save();g.translate(x,y);g.rotate((s.z-.6)*.65+.38);
   glow(g,ember,0,0,3*r,5*r,.59*f);
-  g.fillStyle=s.color===1?'#f2ffdd':'#c1fe42';g.globalAlpha=clamp(f*.9);
+  g.fillStyle=s.color===1?colors.pale:colors.main;g.globalAlpha=clamp(f*.9);
   g.fillRect(-r*.26,0,r*.52,r*(s.color===2?4.5:1.7));g.restore();
  }g.restore()
 }
@@ -225,59 +212,21 @@ function glitter(g,t,alpha,sideOnly=false){
 
 const crestFile=process.argv[4], previewFile=process.argv[5];
 const title=String(process.argv[6] || '').normalize('NFC').replace(/[\p{N}\p{C}#]+/gu,' ').trim().toLocaleUpperCase('pt-BR');
-const profile=new Path2D('M0 -259 Q85 -200 202 -179 C210 43 135 175 0 260 C-135 175 -210 43 -202 -179 Q-85 -200 0 -259 Z');
-function typePlate(name) {
- const c=layer(856,300),tc=c.getContext('2d');
- tc.font='232px Impact,Arial';tc.textAlign='center';tc.translate(426,241);tc.transform(1,0,-.088,1,0,0);
- const f=Math.min(1,722/Math.max(1,tc.measureText(name).width));
- tc.translate(0,(f-1)*92);tc.scale(f,f);
- tc.fillStyle='#18271a';tc.fillText(name,-6,11);tc.fillStyle=neon;tc.fillText(name,-3,7);
- tc.fillStyle=grad(tc,0,-211,0,3,[[0,'#fff'],[.53,'#fbfffa'],[1,'#c2d5c5']]);tc.fillText(name,0,0);
- return c;
-}
 function fit(c,img,x,y,width,height) {
  const f=Math.min(width/img.width,height/img.height);
  const a=img.width*f,b=img.height*f;
  c.drawImage(img,x-a/2,y-b/2,a,b);
 }
-function paintIntro(g,t){
- g.drawImage(night,0,0);
- g.save();g.globalCompositeOperation='lighter';
- for(let i=0;i<4;i++)glow(g,fog,110+i*242+135*Math.sin(i*4+t),1080-t*179,475,330,.3);
- glow(g,halo,432,647,522,628,.64+.13*Math.sin(t*7));g.restore();
- roofLights(g,t,127);
- g.save();g.translate(432,656);
- for(let j=4;j>=1;j--){
-  g.save();const s=1+j*.206;
-  g.scale(s,s);g.lineWidth=1.8/s;g.strokeStyle='#bcff8e';
-  g.globalAlpha=.064+.15*(1-.17*j);g.stroke(profile);
-  g.setLineDash([106,673]);g.lineDashOffset=-1160*t+j*138;g.strokeStyle='#b2ff42';g.globalAlpha=.42*(1-.12*j);g.lineWidth=3/s;g.stroke(profile);
-  g.restore();
- }
- g.restore();
- glitter(g,t,.66);
- g.save();g.translate(432,656);
-
- g.shadowColor='#61fa18';g.shadowBlur=26; fit(g,crest,0,0,450,510);g.shadowBlur=0;
- g.globalCompositeOperation='lighter';flare(g,0,-286,bump(t,.51,.19),152);g.restore();
- g.save();g.translate(432,1080+(1-ramp(t,0,.34))*48);g.drawImage(letters,-428,-150);g.restore();
- g.save();g.globalCompositeOperation='lighter';
- glow(g,halo,432,1220,355,18,.67);
- flare(g,136+595*smooth(.02,1.32,t),1220,.94*bump(t,.7,.47),167);g.restore();
-}
 function paintHero(g,t){
  g.drawImage(poster,0,0,w,h);
- g.fillStyle=grad(g,0,0,0,h,[[0,'#04120950'],[.32,'#04110905'],[.68,'#02100700'],[.79,'#04100ef6'],[1,'#020807']]);
+ // The generated poster already includes the player's name.
+ g.fillStyle=grad(g,0,0,0,h,[[0,colors.night+'42'],[.32,'#00000000'],[.82,'#00000000'],[1,colors.night+'58']]);
  g.fillRect(0,0,w,h);
  roofLights(g,t+2,64);
  g.save();g.globalCompositeOperation='lighter';
  for(let i=0;i<3;i++)glow(g,fog,96+i*342+128*Math.sin(t*1.4+i),1150-t*88,440,230,.27);
  g.restore();
  glitter(g,t+1.5,.82,true);
- const f=ramp(t,.07,.52);
- g.save();g.translate(432-860*(1-f),1314);g.rotate(-.042);
- g.drawImage(letters,-428,-150);
- g.fillStyle=neon;g.fillRect(-167,135,334,3);g.restore();
  g.save();g.globalCompositeOperation='lighter';const swipe=smooth(.69,1.74,t);
  flare(g,90+683*swipe,1460-swipe*27,.86*bump(t,1.21,.34),211);
  flare(g,154,686,.93*bump(t,.37,.17),224);g.restore();
@@ -286,7 +235,7 @@ function wipe(g,t){
  if(Math.abs(t)>.32)return;
  const x=432+3570*t;
  g.save();g.translate(x,0);g.transform(1,0,-.31,1,240,0);
- for(const [p,wid,color] of [[-292,13,'#bdff26'],[-238,28,'#e6ffe5'],[-178,309,'#07140f'],[-116,134,'#adff22'],[39,28,'#a5fd20'],[109,65,'#dfffbe'],[211,12,'#aaff1f']]){
+ for(const [p,wid,color] of [[-292,13,colors.main],[-238,28,colors.cool],[-178,309,colors.night],[-116,134,colors.main],[39,28,colors.accent],[109,65,colors.pale],[211,12,colors.light]]){
    g.fillStyle=color;g.fillRect(p,0,wid,1536);
  }
  g.restore();
@@ -301,11 +250,11 @@ function render(t){
  else {finale(g,(t-4)*1.5);glitter(g,t,.54,true);}
  g.save();g.globalCompositeOperation='lighter';
  for (let dt of [t-1.61,t-4.09])if(Math.abs(dt)<.28){
-  g.globalAlpha=clamp(.51*bump(dt,0,.086));g.fillStyle='#d4ffac';g.fillRect(0,0,w,h);
+  g.globalAlpha=clamp(.51*bump(dt,0,.086));g.fillStyle=colors.pale;g.fillRect(0,0,w,h);
  }
  g.restore();
  wipe(g,t-1.5);wipe(g,t-4);
- if(t>7.78){g.fillStyle='rgba(0,8,2,'+smooth(7.78,8.03,t)+')';g.fillRect(0,0,w,h)}
+ if(t>7.78){g.fillStyle='rgba(0,3,8,'+smooth(7.78,8.03,t)+')';g.fillRect(0,0,w,h)}
 }
 
 
@@ -420,9 +369,10 @@ async function main(){
  const image=await loadImage(input);
  poster=layer(w,h);
  const bg=poster.getContext("2d");bg.fillStyle="#030b08";bg.fillRect(0,0,w,h);fit(bg,image,w/2,h/2,w,h);
- crest=await loadImage(crestFile);
- letters=typePlate(title||"EM DESTAQUE");
+ const emblem=prepareEmblem(await loadImage(crestFile));
+ colors=emblem.colors;
  prep();prepArt();
+ paintIntro=intro(emblem,title||"EM DESTAQUE",{glow,fog,glitter,flare,beam});
  const ff=program=>program+(process.platform==="win32"?".exe":"");
  fs.writeFileSync(af,audio());fs.writeFileSync(logo,protectedOverlay());
  const codec=process.env.PLAYER_CLIP_CPU==="1" ?
