@@ -5,6 +5,7 @@ const { createHash, randomUUID } = require("node:crypto");
 const image = require("./image");
 const catalog = require("../catalog/catalog");
 
+const clip = require("./clip");
 const executor = "openai_jogador_escudo_v1";
 const activationFile = dir => path.join(dir, executor + ".verified");
 const owns = order => (order?.image_executor === executor && order.categoria === "jogador_escudo") || catalog.owns(order);
@@ -22,7 +23,7 @@ function replace(file, data) {
   }
 }
 
-function createQueue({ dir, readOrder, writeOrder, readStatus, writeStatus, authorize, onFailure, renderer = image }) {
+function createQueue({ dir, readOrder, writeOrder, readStatus, writeStatus, authorize, onFailure, enqueueClip, renderer = image }) {
   // This service has one Node process and one exclusively mounted Render disk.
   const pending = new Set(), active = new Set();
   const processingOrders = new Set();
@@ -76,7 +77,10 @@ function createQueue({ dir, readOrder, writeOrder, readStatus, writeStatus, auth
     let order = readOrder(base);
     if (!owns(order) || revision(order) !== rev) return finish();
     if (order.image_delivered_revision === rev) {
-      if (readyStates.has(readStatus(base))) writeStatus(base, "pronto");
+      if (readyStates.has(readStatus(base))) {
+        if (clip.isClip(order) && !clip.ready(base, order)) enqueueClip(base, order);
+        else writeStatus(base, "pronto");
+      }
       return finish();
     }
     if (job.phase === "failed") {
@@ -129,10 +133,13 @@ function createQueue({ dir, readOrder, writeOrder, readStatus, writeStatus, auth
       order = readOrder(base);
       replace(path.join(base, "preview_ia4tube.jpg"), preview);
       replace(path.join(base, "resultado_final.png"), result);
-      writeOrder(base, { ...order, status: "pronto", aprovado_cliente: false, baixado_cliente: false,
-        image_delivered_revision: rev, resultado_enviado_em: new Date().toISOString(),
-        descricao_instagram: job.caption || order.descricao_instagram || String(order.fields?.player_name || order.data || "") });
-      writeStatus(base, "pronto");
+      const isClip = clip.isClip(order);
+      const next = { ...order, status: isClip ? "em_producao" : "pronto", aprovado_cliente: false, baixado_cliente: false,
+        image_delivered_revision: rev, [isClip ? "imagem_criada_em" : "resultado_enviado_em"]: new Date().toISOString(),
+        descricao_instagram: job.caption || order.descricao_instagram || String(order.fields?.player_name || order.data || "") };
+      writeOrder(base, next);
+      writeStatus(base, next.status);
+      if (isClip) enqueueClip(base, next);
       fs.rmSync(path.join(base, "ajuste_pendente.txt"), { force: true });
       finish();
     } catch (error) {

@@ -1,0 +1,150 @@
+"use strict";
+
+const fs = require("node:fs");
+const path = require("node:path");
+const { randomUUID, createHash } = require("node:crypto");
+const multer = require("multer");
+const sharp = require("sharp");
+
+const version = "player_crest_clip_v1";
+const isClip = p => p?.categoria === "jogador_escudo" && p.entrega === version;
+const video = "resultado_video.mp4", sample = "previa_video.mp4";
+const revision = p => p?.ajuste_solicitado_em || "original";
+const delivered = p => isClip(p) && p.clip_revision === revision(p);
+function ready(base, p) {
+  return delivered(p) && [video, sample].every(name =>
+    fs.statSync(path.join(base, name), {throwIfNoEntry:false})?.size > 0);
+}
+function info(p) {
+  const f = p.fields || {};
+  return String(f.player_name || f.players?.[0]?.nome || p.data || "")
+    .normalize("NFC").replace(/[\p{C}\p{N}#]+/gu, " ").replace(/\s+/g," ").trim().slice(0,56);
+}
+
+// Each ticket binds one order revision. The API owns the files and the client never receives the ticket.
+function create({dir, read, write, status, setStatus}) {
+  const file = key => path.join(dir, key + ".json");
+  const leases = new Map(), waiters = new Set();
+  let lastSeen = 0;
+  const online = () => Date.now() - lastSeen < 120000;
+  function save(key, job) {
+    const tmp = file(key) + "." + randomUUID() + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(job));
+    fs.renameSync(tmp, file(key));
+  }
+  function remove(key) {
+    leases.delete(key);
+    fs.rmSync(file(key), {force:true});
+  }
+  function enqueue(base,p) {
+    if (!isClip(p) || ready(base,p)) return;
+    const rev = revision(p);
+    const key = createHash("sha256").update(JSON.stringify([base,rev])).digest("hex");
+    fs.mkdirSync(dir, {recursive:true});
+    if (!fs.existsSync(file(key))) save(key, {base,rev,since:Date.now(),attempts:0});
+    for (const done of waiters) done();
+  }
+  function get(key) {
+    if (!/^[a-f0-9]{64}$/.test(key) || !fs.existsSync(file(key))) return;
+    const job = JSON.parse(fs.readFileSync(file(key),"utf8"));
+    const p = read(job.base);
+    if (!isClip(p) || job.rev !== revision(p) || !["em_producao","novo","ajuste_pendente"].includes(status(job.base))) {
+      remove(key);
+      return;
+    }
+    if (ready(job.base,p)) {
+      setStatus(job.base,"pronto");
+      remove(key);
+      return;
+    }
+    return {job,p};
+  }
+  function claim(){
+    if (!fs.existsSync(dir)) return;
+    const jobs = fs.readdirSync(dir).filter(f=>f.endsWith(".json")).map(f=>f.slice(0,-5))
+      .filter(key=>(leases.get(key)?.until||0)<Date.now())
+      .sort((a,b)=>fs.statSync(file(a)).birthtimeMs-fs.statSync(file(b)).birthtimeMs);
+    for(const key of jobs){
+      const current = get(key);
+      if (!current || current.job.retryAt > Date.now()) continue;
+      const lease = randomUUID();
+      leases.set(key,{lease,until:Date.now()+120000});
+      return {key,lease,orderId:path.basename(current.job.base),name:info(current.p),queued_ms:Date.now()-current.job.since};
+    }
+  }
+  const claimPath="/bot/clipes";
+  function mount(app,auth,isAdmin,wrap) {
+    function admin(req,res,next){
+      res.set("Cache-Control","private, no-store");
+      if (!isAdmin(req)) return res.sendStatus(403);
+      next();
+    }
+    function leased(req,res,next) {
+      const {key}=req.params, lease=leases.get(key);
+      if(!lease || lease.until<Date.now() || lease.lease!==req.get("X-Clip-Lease") || !get(key)) return res.sendStatus(409);
+      next();
+    }
+    app.post(claimPath+"/proximo",auth,admin,wrap(async(req,res)=>{
+      lastSeen=Date.now();
+      let job=claim();
+      if(!job && req.body?.wait===true && waiters.size<4) {
+        await new Promise(resolve=>{
+          const done=()=>{clearTimeout(timer); waiters.delete(done);res.off("close",done);resolve();};
+          const timer=setTimeout(done,18000);
+          waiters.add(done);res.once("close",done);
+        });
+        if(res.destroyed) return;
+        job=claim();
+      }
+      res.json({ok:true,job:job||null});
+    }));
+    app.get(claimPath+"/:key/:asset",auth,admin,leased,wrap(async(req,res)=>{
+      const {job}=get(req.params.key);
+      if(req.params.asset==="arte") return res.type("png").sendFile(path.join(job.base,"resultado_final.png"));
+      if(req.params.asset!=="escudo")return res.sendStatus(404);
+      // Decode client files in the existing bounded image decoder, never in a command shell.
+      const bytes=await sharp(path.join(job.base,"escudo1.png"),{limitInputPixels:60000000})
+        .rotate().resize(640,640,{fit:"inside",withoutEnlargement:true}).png().toBuffer();
+      return res.type("png").send(bytes);
+    }));
+    app.post(claimPath+"/:key/falha",auth,admin,leased,(req,res)=>{
+      const {key}=req.params;
+      const {job,p}=get(key);
+      if(++job.attempts>=3) {
+        write(job.base,{...p,status:"erro",clip_error:"falha_na_montagem"});
+        setStatus(job.base,"erro");remove(key);
+      } else {
+        job.retryAt=Date.now()+job.attempts*15000;
+        save(key,job);leases.delete(key);
+      }
+      res.json({ok:true});
+    });
+    const upload=multer({storage:multer.memoryStorage(),limits:{files:2,fields:0,fileSize:6*1024*1024}})
+      .fields([{name:"final",maxCount:1},{name:"previa",maxCount:1}]);
+    app.post(claimPath+"/:key/pronto",auth,admin,leased,upload,leased,wrap(async(req,res)=>{
+      const {key}=req.params;
+      const {job,p}=get(key);
+      const final=req.files?.final?.[0]?.buffer, preview=req.files?.previa?.[0]?.buffer;
+      const mp4=b=>b?.length>4000 && b.toString("ascii",4,8)==="ftyp" &&
+        b.includes(Buffer.from("moov")) && b.includes(Buffer.from("mdat"));
+      if(!mp4(final)|| !mp4(preview) || preview.length>=final.length || preview.length>1200000) return res.sendStatus(422);
+      for(const [name,bytes] of [[video,final],[sample,preview]]) {
+        const dest=path.join(job.base,name);
+        fs.writeFileSync(dest+".tmp",bytes);
+        fs.renameSync(dest+".tmp",dest);
+      }
+      const at=new Date().toISOString();
+      const patch={...p,status:"pronto",clip_revision:job.rev,resultado_enviado_em:at,
+        aprovado_cliente:false,baixado_cliente:false};
+      write(job.base,patch);
+      setStatus(job.base,"pronto");
+      remove(key);
+      console.log("[clipe_jogador]",JSON.stringify({id:path.basename(job.base),stage_ms:Date.now()-job.since,
+        total_ms:Date.now()-Date.parse(p.criado_em),video:final.length,preview:preview.length}));
+      res.json({ok:true});
+    }));
+  }
+  return {mount,enqueue,online};
+}
+
+module.exports={version,isClip,delivered,ready,create,sample};

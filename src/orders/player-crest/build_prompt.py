@@ -23,7 +23,7 @@ def render(order):
     if not name:
         raise ValueError("Nome do jogador ausente")
     position = normalize_text(fields.get("player_position"))
-    number = fields.get("player_number")
+    number = None if order.get("entrega") == "player_crest_clip_v1" else fields.get("player_number")
     number = normalize_text(str(number)) if number is not None else ""
     text_lines = [value for value in (name, position, number) if value]
     other_sport = is_nonfootball_order(model)

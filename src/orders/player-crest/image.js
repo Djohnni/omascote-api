@@ -4,6 +4,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const sharp = require("sharp");
+const { isClip } = require("./clip");
 const { protectedJpeg } = require("../image-preview");
 const catalog = require("../catalog/catalog");
 
@@ -17,12 +18,13 @@ function buildPrompt(order) {
     input: JSON.stringify(order), encoding: "utf8", timeout: 10000, windowsHide: true,
   });
   if (result.error || result.status !== 0 || !result.stdout.trim()) throw new Error("prompt_indisponivel");
-  return result.stdout;
+  return result.stdout + (isClip(order) ? "\nA arte será o quadro final de um vídeo. Mantenha o atleta inteiro dentro do quadro, sem close ou zoom e sem inventar partes do corpo ausentes da foto. Não inclua número do jogador, nem mesmo na camisa ou no calção. Não altere datas ou texto do escudo. Coloque o nome no rodapé, abaixo do jogador. Mantenha o nome legível." : "");
 }
 
 async function prepare(base, order, scratch) {
   if (catalog.owns(order)) return catalog.prepare(base, order, scratch);
   const form = new FormData();
+  if (isClip(order)) form.clipOrder = path.basename(base);
   for (const [key, value] of Object.entries({
     model, prompt: buildPrompt(order), size: "864x1536", quality: "medium", output_format: "jpeg", n: "1",
   })) form.append(key, value);
@@ -84,6 +86,10 @@ async function generate(form) {
     throw error;
   }
   const payload = await response.json();
+  if (form.clipOrder && payload.usage) {
+    const {input_tokens, input_tokens_details, output_tokens} = payload.usage;
+    console.log("[clipe_consumo]",JSON.stringify({id:form.clipOrder, model,input_tokens,input_tokens_details,output_tokens}));
+  }
   const encoded = payload.data?.[0]?.b64_json;
   if (typeof encoded !== "string" || !encoded.length) throw new Error("openai_sem_imagem");
   return Buffer.from(encoded, "base64");

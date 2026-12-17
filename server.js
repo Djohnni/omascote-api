@@ -156,7 +156,14 @@ const DATA_DIR = process.env.OMASCOTE_DATA_DIR
     : path.join(__dirname, "dados");
 
 const PEDIDOS_DIR = path.join(DATA_DIR, "pedidos");
+const playerClip = require("./src/orders/player-crest/clip");
+const clipQueue = playerClip.create({dir:path.join(DATA_DIR,"fila_clipes_jogador"),
+  read:readPedido, write:writePedidoAtomic, status:readOrderStatus, setStatus:orderStorage.writeStatus});
+function previewComplete(base,p) {
+  return imagePreview.ready(base) && (!playerClip.isClip(p) || playerClip.ready(base,p));
+}
 const playerCrestQueue = playerCrest.createQueue({
+  enqueueClip: clipQueue.enqueue,
   dir: path.join(DATA_DIR, "fila_jogador_escudo"),
   readOrder: readPedido, writeOrder: writePedidoAtomic,
   readStatus: readOrderStatus, writeStatus: orderStorage.writeStatus,
@@ -1094,6 +1101,7 @@ function pedidoTemVideoSolicitado(pedido = {}) {
 
 function pedidoPodeAcessarVideo(reqOuUsuario, pedido = {}) {
   if (pedido.pagamento_metodo === "bonus_testador") return false;
+  if (playerClip.isClip(pedido)) return playerClip.delivered(pedido);
   if (!pedidoTemVideoSolicitado(pedido)) return false;
   const generation = pedido.video_generation || {};
   if (generation.commercial === true || generation.delivery_mode === "image_video") return true;
@@ -2255,7 +2263,7 @@ async function criarOuReutilizarOrderV2Locked({ ownerId, flow, itens, batchId = 
     if (!imagePreview.isPreview(item.pedido)) continue;
     item.pedido = readPedido(item.base);
     if (!imagePreview.isPreview(item.pedido) || !item.pedido.pagamento_pendente ||
-        !imagePreview.ready(item.base) || readOrderStatus(item.base) !== "pronto" ||
+        !previewComplete(item.base,item.pedido) || readOrderStatus(item.base) !== "pronto" ||
         item.pedido.resgate_em_andamento) {
       throw criarErroMpOrdersV2("PREVIEW_NOT_PAYABLE", "Confira a prévia e o pagamento em Meus pedidos.", { status: 409 });
     }
@@ -6858,6 +6866,7 @@ function encontrarClienteIdPorPerfilId(perfilId) {
 }
 
 function pedidoLiberadoParaGaleria(item) {
+  if (playerClip.isClip(item?.pedido)) return false;
   if (!item || !item.base || !item.pedido) return false;
   if (item.pedido.pagamento_metodo === "bonus_testador") {
     try { if (!testerBonusOrderAuthorization(item.pedido).authorized) return false; }
@@ -8026,6 +8035,10 @@ function validateOrderDownload(whatsapp, pedidoId, options = {}) {
     };
   }
 
+  if (playerClip.isClip(pedido) && (options.resultFilename !== "resultado_video.mp4" ||
+      readOrderStatus(base) !== "pronto" || !playerClip.ready(base,pedido))) {
+    return { ok:false, status:403, error:"Este pedido entrega somente o vídeo pronto." };
+  }
   const resultFilename = options.resultFilename === "resultado_video.mp4"
     ? "resultado_video.mp4"
     : "resultado_final.png";
@@ -14702,6 +14715,11 @@ function criarPedidoHandlerAsync(categoria) {
     const artCheckout = !dueloOrder && req.body?.art_credit_checkout === "1" && TESTER_BONUS_ELIGIBLE_PRODUCTS.includes(categoria);
     const artKind = bonusOptions.isVideo ? "video" : "image";
     const previewFirst = previewCheckout && !dueloOrder && !bonusOptions.isVideo;
+    const clipOrder = previewFirst && categoria === "jogador_escudo";
+    if (clipOrder && (!clipQueue.online() || cloudExecutor !== playerCrest.executor)) {
+      limparUploadsTemporarios(req.files);
+      return res.status(503).json({ok:false,error:"O vídeo Jogador + Escudo está temporariamente indisponível. Tente novamente em alguns minutos. Nada foi cobrado."});
+    }
     try {
       if (TESTER_BONUS_ELIGIBLE_PRODUCTS.includes(categoria) &&
           !bonusOptions.isVideo && !bonusOptions.hasPaidAddon && testerBonusSummary(c, whatsapp).granted) {
@@ -15168,6 +15186,7 @@ function criarPedidoHandlerAsync(categoria) {
       : null;
     const initialOrderPatch = {
       ...(cloudExecutor ? { image_executor: cloudExecutor } : {}),
+      ...(clipOrder ? { entrega: playerClip.version } : {}),
       ...(planoOrderPatch || {}),
       ...(cobertoPeloBonusTestador ? buildTesterBonusCoveredOrderPatch({
         customerKey: testerCustomerKey, reservation: testerBonusReservation, value: custoPedido
@@ -15842,6 +15861,7 @@ app.post(
 );
 
 // ===== BOT ADMIN: LISTAR NOVOS DE TODOS OS CLIENTES =====
+clipQueue.mount(app, auth, isBotAdmin, safeAsyncRoute);
 app.get("/bot/pedidos/novos", auth, safeAsyncRoute(async (req, res) => {
   if (!isBotAdmin(req)) {
     return res.status(403).json({ ok: false, error: "Acesso negado" });
@@ -16013,7 +16033,7 @@ app.get("/meus-pedidos", auth, (req, res) => {
     const resultadoVideoPath = path.join(item.base, "resultado_video.mp4");
     const status = readOrderStatus(item.base, item.pedido.status || "novo");
     const previewOrder = imagePreview.isPreview(item.pedido);
-    const imagemPronta = previewOrder ? status === "pronto" && imagePreview.ready(item.base) : fs.existsSync(resultadoFinalPath);
+    const imagemPronta = previewOrder ? status === "pronto" && previewComplete(item.base,item.pedido) : fs.existsSync(resultadoFinalPath);
     const cadastroPendente = imagemVisitanteExigeConta(item.pedido, req.user, clientes);
     const videoVisivel = pedidoPodeAcessarVideo(req, item.pedido);
     const videoPronto = videoVisivel && fs.existsSync(resultadoVideoPath);
@@ -16032,6 +16052,7 @@ app.get("/meus-pedidos", auth, (req, res) => {
         ? urlPreviaPedido(req, item.id, item.pedido)
         : null,
       imagem_pronta: imagemPronta,
+      ...(playerClip.isClip(item.pedido) ? {somente_video:true} : {}),
       video_pronto: videoPronto,
       video_generation: videoVisivel
         ? item.pedido.video_generation || null
@@ -16096,7 +16117,7 @@ app.post("/pedidos/:id/pagar-com-saldo", auth, safeAsyncRoute((req, res) => with
   }
 
   const unlock = imagePreview.isPreview(pedido);
-  if (unlock && (!imagePreview.ready(base) || readOrderStatus(base) !== "pronto" || pedido.mp_order_id)) {
+  if (unlock && (!previewComplete(base,pedido) || readOrderStatus(base) !== "pronto" || pedido.mp_order_id)) {
     return res.status(409).json({ ok: false, error: pedido.mp_order_id ?
       "Este pedido já tem um Pix. Confira o pagamento em Meus pedidos." : "Aguarde a prévia da imagem." });
   }
@@ -16405,6 +16426,7 @@ app.post("/pedidos/:id/aprovar", auth, async (req, res) => {
 
   const pedidoPath = path.join(base, "pedido.json");
   const pedido = safeReadJson(pedidoPath) || {};
+  if (playerClip.isClip(pedido) && (!playerClip.ready(base,pedido) || readOrderStatus(base)!=="pronto")) return res.status(403).json({ok:false,error:"Este pedido entrega somente o vídeo pronto."});
   if (imagemVisitanteExigeConta(pedido, req.user)) return res.status(403).json({ ok: false, error: "Entre na sua conta para ver esta imagem." });
   const bonusVerification = await verificarAutorizacaoPedidoPlano(base, pedido);
   if (!bonusVerification.ok) return weeklyPlanOrderAccessError(res, bonusVerification);
@@ -16912,6 +16934,7 @@ app.get("/pedidos/:id/download-resultado", auth, safeAsyncRoute(async (req, res)
 
   const pedidoPath = path.join(base, "pedido.json");
   const pedido = safeReadJson(pedidoPath) || {};
+  if (playerClip.isClip(pedido)) return res.status(403).json({ok:false,error:"Este pedido entrega somente o vídeo pronto."});
   if (imagemVisitanteExigeConta(pedido, req.user)) return res.status(403).json({ ok: false, error: "Entre na sua conta para ver esta imagem." });
 
   const verification = await verificarAutorizacaoPedidoPlano(base, pedido);
@@ -16977,7 +17000,7 @@ app.get("/pedidos/:id/info", auth, (req, res) => {
   const status = readOrderStatus(base, "novo");
 
   const imagem_pronta = imagePreview.isPreview(pedido)
-    ? status === "pronto" && imagePreview.ready(base) : fs.existsSync(resultadoFinalPath);
+    ? status === "pronto" && previewComplete(base,pedido) : fs.existsSync(resultadoFinalPath);
   const cadastroPendente = imagemVisitanteExigeConta(pedido, req.user);
   const videoVisivel = pedidoPodeAcessarVideo(req, pedido);
   const video_pronto = videoVisivel && fs.existsSync(resultadoVideoPath);
@@ -16988,6 +17011,7 @@ app.get("/pedidos/:id/info", auth, (req, res) => {
     status,
     categoria: pedido.categoria || "",
     imagem_pronta,
+    ...(playerClip.isClip(pedido) ? {somente_video:true} : {}),
     video_pronto,
     video_generation: videoVisivel
       ? pedido.video_generation || null
@@ -17067,13 +17091,17 @@ app.get("/pedidos/:id/preview", (req, res) => {
     if (link?.tipo !== "visitor_preview" || link.pedido !== pedidoId ||
         typeof link.conta !== "string" || getPedidoBase(link.conta, pedidoId) !== base ||
         (imagePreview.isPreview(pedido) && (readClientes()[link.conta]?.visitor_order_owner ||
-          readOrderStatus(base) !== "pronto" || !imagePreview.ready(base))) ||
+          readOrderStatus(base) !== "pronto" || !previewComplete(base,pedido))) ||
         imagemVisitanteExigeConta(pedido, {whatsapp:link.conta, visitor_session:link.visitante === true})) {
       return res.status(403).json({ ok: false, error: "Entre na sua conta para ver esta imagem." });
     }
     setPrivateDownloadHeaders(res);
   }
 
+  if (req.query.clipe === "1" && playerClip.isClip(pedido)) {
+    res.set({"Content-Type":"video/mp4","Cache-Control":"private, no-store","Content-Disposition":"inline"});
+    return res.sendFile(path.join(base,playerClip.sample));
+  }
   if (!fs.existsSync(previewProtegidaPath)) {
     return res.status(404).json({ ok: false, error: "Imagem ainda não ficou pronta" });
   }
@@ -17095,6 +17123,7 @@ app.get("/pedidos/:id/zip", auth, safeAsyncRoute(async (req, res) => {
 
   const pedidoPath = path.join(base, "pedido.json");
   const pedido = safeReadJson(pedidoPath) || {};
+  if (playerClip.isClip(pedido)) return res.status(403).json({ok:false,error:"Este pedido entrega somente o vídeo pronto."});
   if (imagemVisitanteExigeConta(pedido, req.user, undefined, false)) return res.status(403).json({ ok: false, error: "Entre na sua conta para baixar este ZIP." });
 
   const verification = await verificarAutorizacaoPedidoPlano(base, pedido);
@@ -18189,6 +18218,7 @@ if (require.main === module) {
 
 module.exports = {
   app,
+  ...(process.env.NODE_ENV === "test" ? { __imageQueue:playerCrestQueue } : {}),
   __radarReleaseCandidate: {
     config: radarConfig,
     observabilitySnapshot: () => radarObservability.snapshot(),
