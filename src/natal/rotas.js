@@ -1,0 +1,283 @@
+"use strict";
+
+const { createHash, randomBytes } = require("node:crypto");
+const fs = require("node:fs/promises");
+const path = require("node:path");
+const { promisify } = require("node:util");
+const express = require("express");
+const multer = require("multer");
+const sharp = require("sharp");
+
+const MB = 1024 * 1024;
+const LIMITE_LOGO = 8 * MB;
+const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
+const CODIGO = /^NT-[A-F0-9]{10}$/;
+const FORMATOS = new Map([["image/jpeg", "jpeg"], ["image/png", "png"], ["image/webp", "webp"]]);
+const TRANSICOES = {
+  recebido: ["processando", "erro"],
+  processando: ["pronto", "erro"],
+  erro: ["processando"],
+  pronto: []
+};
+const hash = bytes => createHash("sha256").update(bytes).digest("hex");
+const rota = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(next);
+
+class Falha extends Error {
+  constructor(status, mensagem) {
+    super(mensagem);
+    this.status = status;
+  }
+}
+
+function exigir(valido, status, mensagem) {
+  if (!valido) throw new Falha(status, mensagem);
+}
+
+function texto(valor, campo) {
+  const s = typeof valor === "string" ? valor.normalize("NFC").trim() : "";
+  exigir(s.length <= 60 && /[\p{L}\p{N}]/u.test(s) && !/[<>\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(s),
+    400, "Confira o " + campo + " da empresa. Use até 60 caracteres.");
+  return s.replace(/ +/g, " ");
+}
+
+function ficha(body) {
+  const { requestId, nome, ramo, whatsapp } = body || {};
+  exigir(typeof requestId === "string" && UUID.test(requestId), 400, "Envio inválido. Reabra o formulário.");
+  const id = hash(requestId.toLowerCase());
+  const campos = Object.keys(body);
+  if (campos.length === 1) return { id, nome: "", ramo: "", whatsapp: "" };
+  // Aceita também abas ainda abertas com a ficha antiga, mas nunca fichas parciais.
+  exigir(campos.length === 4 && ["nome", "ramo", "whatsapp"].every(k => Object.hasOwn(body, k)),
+    400, "Confira o formulário e envie uma única logo.");
+  exigir(typeof whatsapp === "string" && /^\+?[0-9 ().-]{10,25}$/.test(whatsapp.trim()),
+    400, "Informe o WhatsApp com DDD.");
+  const numero = whatsapp.replace(/\D/g, "");
+  const local = numero.length > 11 && numero.startsWith("55") ? numero.slice(2) : numero;
+  exigir(/^[1-9]\d{9,10}$/.test(local) && !/^(\d)\1+$/.test(local), 400, "Confira o WhatsApp com DDD.");
+  return { id, nome: texto(nome, "nome"), ramo: texto(ramo, "ramo"), whatsapp: "55" + local };
+}
+
+async function imagem(file) {
+  try {
+    const foto = sharp(file.buffer, { limitInputPixels: 20_000_000, failOn: "error" });
+    const info = await foto.metadata();
+    if (info.format !== FORMATOS.get(file.mimetype) || info.pages > 1) throw new Error();
+    // Decodifica e regrava sem EXIF, orientação pendente ou nome fornecido pelo cliente.
+    const png = await foto.rotate().resize(2048, 2048, { fit: "inside", withoutEnlargement: true })
+      .toColourspace("srgb").png().toBuffer();
+    if (png.length > 16 * MB) throw new Error();
+    const { channels } = await sharp(png).stats();
+    if (info.hasAlpha && channels.at(-1).max === 0) {
+      throw new Falha(422, "A imagem está totalmente transparente. Escolha outra logo.");
+    }
+    // A silhueta de uma marca de cor única pode estar inteiramente no canal alfa.
+    exigir(channels.some(c => c.max > c.min), 422, "A imagem tem apenas uma cor. Envie uma logo visível.");
+    return png;
+  } catch (e) {
+    if (e instanceof Falha) throw e;
+    throw new Falha(422, "Envie uma logo válida em JPG, PNG ou WebP, sem animação e de até 20 megapixels.");
+  }
+}
+
+function createNatalRouter({ dataDir, auth, isAdmin, ip, limitePorHora = 30, prazoEnvioMs = 90_000 }) {
+  if (!Number.isSafeInteger(limitePorHora) || limitePorHora < 0 ||
+      !Number.isSafeInteger(prazoEnvioMs) || prazoEnvioMs < 1) throw new TypeError("Limites de Natal inválidos.");
+  const router = express.Router();
+  const base = path.resolve(dataDir, "natal");
+  const porCodigo = new Map(), porId = new Map(), limites = new Map();
+  let iniciado = false, fila = Promise.resolve(), enviando = 0;
+
+  const upload = promisify(multer({
+    storage: multer.memoryStorage(),
+    // O parser sinaliza o limite ao atingir o último byte.
+    limits: { files: 1, fields: 4, fieldSize: 320, fieldNameSize: 32, parts: 6, fileSize: LIMITE_LOGO + 1 }
+  }).single("logo"));
+
+  async function receber(req, res) {
+    let timer;
+    const expiracao = new Promise((_, rejeitar) => {
+      timer = setTimeout(() => {
+        res.set("Connection", "close");
+        req.unpipe();
+        req.resume();
+        rejeitar(new Falha(408, "O envio demorou demais. Tente novamente."));
+      }, prazoEnvioMs);
+    });
+    try {
+      await Promise.race([upload(req, res), expiracao]);
+    } catch (err) {
+      if (err instanceof Falha) throw err;
+      if (err.code === "LIMIT_FILE_SIZE") throw new Falha(413, "A logo pode ter até 8 MB.");
+      throw new Falha(400, "Confira o formulário e envie uma única logo.");
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function registrar(p) {
+    porCodigo.set(p.codigo, p);
+    porId.set(p.id, p);
+  }
+
+  // Uma instância do servidor. Serializa alterações de status e criação por UUID.
+  // A fila de Natal fica separada dos produtos faturáveis do bot.
+  function exclusivo(fn) {
+    const tarefa = fila.then(async () => {
+      if (!iniciado) {
+        await fs.mkdir(base, { recursive: true, mode: 0o700 });
+        for (const id of await fs.readdir(base)) {
+          if (!/^[a-f0-9]{64}$/.test(id)) continue;
+          const p = JSON.parse(await fs.readFile(path.join(base, id, "pedido.json"), "utf8"));
+          if (p.id !== id || !CODIGO.test(p.codigo) || !Object.hasOwn(TRANSICOES, p.status)) {
+            throw new Error("Registro de Natal inválido");
+          }
+          registrar(p);
+        }
+        iniciado = true;
+      }
+      return fn();
+    });
+    fila = tarefa.catch(() => {});
+    return tarefa;
+  }
+
+  function limitar(origem) {
+    const agora = Date.now();
+    for (const [chave, limite] of limites) if (limite.ate <= agora) limites.delete(chave);
+    if (!limites.has(origem)) {
+      exigir(limites.size < 5000, 429, "Muitos envios. Aguarde um pouco.");
+      limites.set(origem, { n: 0, ate: agora + 15 * 60 * 1000 });
+    }
+    exigir(++limites.get(origem).n <= 12, 429, "Muitos envios. Aguarde alguns minutos e tente novamente.");
+  }
+
+  async function criar(dados, file) {
+    const entrada = hash(file.buffer);
+    const anterior = porId.get(dados.id);
+    const conflito = "Este envio já foi concluído com outros dados. Inicie um novo pedido.";
+    if (anterior) {
+      exigir(anterior.nome === dados.nome && anterior.ramo === dados.ramo &&
+        anterior.whatsapp === dados.whatsapp, 409, conflito);
+    }
+    const inicio = Date.now() - 3600000;
+    const pedidos = [...porCodigo.values()];
+    const recentes = pedidos.filter(p => Date.parse(p.criadoEm) > inicio);
+    // Enquanto não há entrega, outra aba ou um PC offline por horas não pode gerar novo custo.
+    const candidatos = anterior ? [anterior] : pedidos.filter(p => p.status !== "pronto" || Date.parse(p.criadoEm) > inicio);
+    const iguais = candidatos.filter(p => p.whatsapp === dados.whatsapp &&
+      p.nome.toLowerCase() === dados.nome.toLowerCase() && p.ramo.toLowerCase() === dados.ramo.toLowerCase());
+    let repetido = iguais.find(p => p.entrada === entrada);
+    if (repetido) return { codigo: repetido.codigo, criado: false };
+    const png = await imagem(file);
+    const sha256 = hash(png);
+    // Mesma arte com outro nome, metadados ou compressão ainda é o mesmo envio.
+    repetido = iguais.find(p => p.sha256 === sha256);
+    if (repetido) return { codigo: repetido.codigo, criado: false };
+    exigir(!anterior, 409, conflito);
+    exigir(recentes.length < limitePorHora, 429, "O limite de pedidos da última hora foi atingido. Tente mais tarde.");
+    // Não entregue o recibo de uma ficha antiga a quem informou dados diferentes.
+    exigir(!candidatos.some(p => p.status !== "pronto" && p.sha256 === sha256),
+      409, "Já existe um pedido com esta logo em andamento. Consulte o atendimento.");
+    const espaco = await fs.statfs(base);
+    exigir(espaco.bavail * espaco.bsize > png.length + 256 * MB, 507, "Sem espaço para receber a logo no momento.");
+    let codigo;
+    do { codigo = "NT-" + randomBytes(5).toString("hex").toUpperCase(); } while (porCodigo.has(codigo));
+    const p = { ...dados, codigo, entrada, sha256, criadoEm: new Date().toISOString(), status: "recebido" };
+    // Só um diretório completo pode ser visto pelo PC ou recuperado após reinício.
+    const temporario = await fs.mkdtemp(path.join(base, ".envio-"));
+    try {
+      await fs.writeFile(path.join(temporario, "logo.png"), png, { mode: 0o600 });
+      await fs.writeFile(path.join(temporario, "pedido.json"), JSON.stringify(p), { mode: 0o600 });
+      await fs.rename(temporario, path.join(base, p.id));
+    } catch (err) {
+      if (path.dirname(temporario) === base && path.basename(temporario).startsWith(".envio-")) {
+        await fs.rm(temporario, { recursive: true, force: true }).catch(() => {});
+      }
+      throw err;
+    }
+    registrar(p);
+    return { codigo, criado: true };
+  }
+
+  function localizar(codigo) {
+    const p = porCodigo.get(codigo);
+    exigir(p, 404, "Pedido não encontrado.");
+    return p;
+  }
+
+  router.use((req, res, next) => {
+    res.set({ "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer" });
+    next();
+  });
+
+  router.post("/pedidos", rota(async (req, res) => {
+    limitar(ip(req) || req.ip || "local");
+    exigir(req.is("multipart/form-data"), 415, "Envie o formulário com a logo.");
+    exigir(Number(req.get("content-length") || 0) <= LIMITE_LOGO + 65536, 413, "A logo pode ter até 8 MB.");
+    exigir(enviando < 2, 503, "Há outros envios em andamento. Tente novamente em instantes.");
+    enviando++;
+    try {
+      await receber(req, res);
+      exigir(req.file?.size, 400, "Selecione a logo da empresa.");
+      exigir(FORMATOS.has(req.file.mimetype), 415, "Use JPG, PNG ou WebP.");
+      const dados = ficha(req.body);
+      const resultado = await exclusivo(() => criar(dados, req.file));
+      res.status(resultado.criado ? 201 : 200).json({ ok: true, codigo: resultado.codigo });
+    } finally {
+      enviando--;
+    }
+  }));
+
+  router.use("/admin", auth, (req, res, next) => {
+    exigir(isAdmin(req) === true, 403, "Acesso exclusivo do administrador.");
+    next();
+  });
+
+  router.get("/admin/pedidos", rota(async (req, res) => {
+    const pedidos = await exclusivo(() => [...porCodigo.values()].filter(p => p.status !== "pronto")
+      .sort((a, b) => a.criadoEm.localeCompare(b.criadoEm))
+      .map(({ codigo, nome, ramo, whatsapp, criadoEm, status, sha256 }) =>
+        ({ codigo, nome, ramo, whatsapp, criadoEm, status, sha256 })));
+    res.json({ ok: true, pedidos });
+  }));
+
+  router.get("/admin/pedidos/:codigo/logo", rota(async (req, res) => {
+    const p = await exclusivo(() => localizar(req.params.codigo));
+    const png = await fs.readFile(path.join(base, p.id, "logo.png"));
+    exigir(hash(png) === p.sha256, 500, "A logo não passou na conferência de integridade.");
+    res.type("image/png").send(png);
+  }));
+
+  router.post("/admin/pedidos/:codigo/status", express.json({ limit: "1kb" }), rota(async (req, res) => {
+    const { status, reserva } = req.body || {};
+    exigir(["processando", "pronto", "erro"].includes(status), 400, "Status inválido.");
+    exigir(typeof reserva === "string" && UUID.test(reserva), 400, "Reserva inválida.");
+    const chave = hash(reserva.toLowerCase());
+    await exclusivo(async () => {
+      const p = localizar(req.params.codigo);
+      exigir(!p.reserva || p.reserva === chave, 409, "Pedido reservado por outro computador.");
+      if (p.status === status) return;
+      exigir(TRANSICOES[p.status].includes(status), 409, "Mudança de status não permitida.");
+      const atualizado = { ...p, status, reserva: chave };
+      const arquivo = path.join(base, p.id, "pedido.json");
+      const temporario = arquivo + ".part";
+      await fs.writeFile(temporario, JSON.stringify(atualizado), { mode: 0o600 });
+      await fs.rename(temporario, arquivo);
+      registrar(atualizado);
+    });
+    res.json({ ok: true });
+  }));
+
+  router.use((req, res) => res.status(404).json({ ok: false, error: "Página não encontrada." }));
+  router.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    if (err instanceof Falha) return res.status(err.status).json({ ok: false, error: err.message });
+    if (err.status === 400 || err.status === 413 || err.status === 415) {
+      return res.status(err.status).json({ ok: false, error: "Dados inválidos." });
+    }
+    res.status(500).json({ ok: false, error: "Não foi possível concluir. Tente novamente." });
+  });
+  return router;
+}
+
+module.exports = { createNatalRouter };

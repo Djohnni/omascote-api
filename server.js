@@ -386,6 +386,17 @@ app.use("/time", require("./src/time/rotas").createTimeRouter({
   ip: req => visitorClientIp(req, radarConfig) || resolveClientIp(req, radarConfig)
 }));
 
+// Fila própria do Mascote Auto F5. A negociação é feita pelo WhatsApp.
+app.use("/natal", require("./src/natal/rotas").createNatalRouter({
+  dataDir: DATA_DIR,
+  auth,
+  isAdmin(req) {
+    const conta = isBotAdmin(req) && readClientes()[req.user?.whatsapp];
+    return Boolean(conta && conta.ativo !== false);
+  },
+  ip: req => visitorClientIp(req, radarConfig) || resolveClientIp(req, radarConfig)
+}));
+
 const generalJsonParser = express.json({ limit: "50mb" });
 app.use((req, res, next) => {
   if (

@@ -1,0 +1,293 @@
+"use strict";
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { createHash, randomUUID } = require("node:crypto");
+const { once } = require("node:events");
+const fs = require("node:fs/promises");
+const http = require("node:http");
+const path = require("node:path");
+const express = require("express");
+const sharp = require("sharp");
+const { createNatalRouter } = require("./rotas");
+
+const foto = (width, height) => sharp({ create: {
+  width, height, channels: 4, background: { r: 224, g: 80, b: 10, alpha: 0.6 }
+} }).composite([{ input: { create: {
+  width: Math.ceil(width / 2), height: Math.ceil(height / 2), channels: 4, background: "#17264b"
+} } }]);
+
+async function iniciar(t, opcoes = {}) {
+  const dataDir = await fs.mkdtemp(path.join(__dirname, ".teste-natal-"));
+  const servidores = [];
+  t.after(async () => {
+    for (const servidor of servidores) {
+      const fechado = new Promise(resolve => servidor.close(resolve));
+      servidor.closeAllConnections();
+      await fechado;
+    }
+    assert.equal(path.dirname(dataDir), __dirname);
+    assert.ok(path.basename(dataDir).startsWith(".teste-natal-"));
+    await fs.rm(dataDir, { recursive: true, force: true, maxRetries: 3 });
+  });
+  let origem;
+  async function subir() {
+    const app = express();
+    app.use("/natal", createNatalRouter({
+      dataDir,
+      auth(req, res, next) {
+        if (!req.get("Authorization")) return res.status(401).json({ ok: false, error: "Sem sessão." });
+        next();
+      },
+      isAdmin: req => req.get("Authorization") === "admin",
+      ip: req => req.ip,
+      ...opcoes
+    }));
+    const servidor = app.listen(0, "127.0.0.1");
+    servidores.push(servidor);
+    await once(servidor, "listening");
+    origem = "http://127.0.0.1:" + servidor.address().port + "/natal";
+  }
+  await subir();
+  const logo = await foto(2700, 900).withExif({ IFD0: { Artist: "Teste" } }).png().toBuffer();
+  const solicitar = (rota, opcoes = {}) => fetch(origem + rota, {
+    redirect: "error", signal: AbortSignal.timeout(6000), ...opcoes
+  });
+  function enviar(dados = {}, bytes = logo, mime = "image/png") {
+    const body = new FormData();
+    const entrada = { requestId: randomUUID(), nome: " Mercado   Exemplo ", ramo: " Supermercado ",
+      whatsapp: "+55 (11) 90000-1234", ...dados };
+    for (const [k, v] of Object.entries(entrada)) if (v != null) body.append(k, v);
+    if (bytes) body.append("logo", new Blob([bytes], { type: mime }), "logo.png");
+    return solicitar("/pedidos", { method: "POST", body });
+  }
+  const admin = (sufixo = "", dados, usuario = "admin") => solicitar("/admin/pedidos" + sufixo, {
+    headers: { Authorization: usuario, "Content-Type": "application/json" },
+    method: dados ? "POST" : "GET", body: dados ? JSON.stringify(dados) : undefined
+  });
+  const listar = async () => (await (await admin()).json()).pedidos;
+  const atualizar = (codigo, status, reserva) => admin("/" + codigo + "/status", { status, reserva });
+  const soLogo = (dados = {}, bytes = logo, mime) => enviar(
+    { nome: null, ramo: null, whatsapp: null, ...dados }, bytes, mime);
+  return { origem, dataDir, subir, enviar, soLogo, solicitar, admin, listar, atualizar };
+}
+
+async function recusa(res, status) {
+  assert.equal(res.status, status);
+  const dados = await res.json();
+  assert.deepEqual(Object.keys(dados).sort(), ["error", "ok"]);
+  assert.equal(dados.ok, false);
+  assert.ok(dados.error);
+}
+
+test("recusa logo totalmente transparente antes de entrar na fila", async t => {
+  const { enviar, listar } = await iniciar(t);
+  const vazia = await sharp({create:{width:64,height:64,channels:4,background:"#00000000"}}).png().toBuffer();
+  await recusa(await enviar({}, vazia),422);
+  assert.deepEqual(await listar(),[]);
+});
+
+test("recusa cor uniforme e aceita marca preta com recorte no canal alfa", async t => {
+  const { soLogo, listar } = await iniciar(t);
+  const uniforme = background => sharp({ create: { width: 100, height: 100, channels: 4, background } });
+  await recusa(await soLogo({}, await uniforme("#ffffff").jpeg().toBuffer(), "image/jpeg"), 422);
+  await recusa(await soLogo({}, await uniforme("#000000").png().toBuffer()), 422);
+  await recusa(await soLogo({}, await uniforme("#ff990080").png().toBuffer()), 422);
+  const preta = await uniforme("#00000000").composite([{ input: {
+    create: { width: 55, height: 30, channels: 4, background: "#000000" }
+  } }]).png().toBuffer();
+  assert.equal((await soLogo({}, preta)).status, 201);
+  assert.equal((await listar()).length, 1);
+});
+
+test("só logo e requestId bastam e não se inventam dados do cliente", async t => {
+  const { soLogo, listar, admin, atualizar, subir } = await iniciar(t);
+  const requestId = randomUUID();
+  const res = await soLogo({ requestId });
+  assert.equal(res.status, 201);
+  const recibo = await res.json();
+  const { codigo } = recibo;
+  assert.match(codigo, /^NT-[A-F0-9]{10}$/);
+  assert.deepEqual(recibo, { ok: true, codigo });
+  await subir();
+  const png = Buffer.from(await (await admin("/" + codigo + "/logo")).arrayBuffer());
+  const [pedido] = await listar();
+  assert.deepEqual(pedido, { codigo, criadoEm: pedido.criadoEm, nome: "", ramo: "", whatsapp: "",
+    status: "recebido", sha256: createHash("sha256").update(png).digest("hex") });
+  const reserva = randomUUID();
+  assert.equal((await atualizar(codigo, "processando", reserva)).status, 200);
+  await recusa(await atualizar(codigo, "processando", randomUUID()), 409);
+  assert.equal((await atualizar(codigo, "pronto", reserva)).status, 200);
+  assert.deepEqual(await listar(), []);
+  assert.deepEqual(await (await soLogo({ requestId })).json(), recibo);
+  assert.deepEqual(await (await soLogo()).json(), recibo);
+});
+
+test("recusa metadados inesperados, fichas incompletas, identificador repetido e logo ausente", async t => {
+  const { soLogo, listar, solicitar } = await iniciar(t);
+  for (const dados of [{ requestId: null }, { status: "pronto" }, { nome: "Empresa" },
+    { ramo: "Mercado", whatsapp: "11900001234" }, { nome: "Empresa", ramo: "", whatsapp: "" },
+    { nome: "Empresa", ramo: "Mercado", reserva: randomUUID() }, { "config[modo]": "flow" }]) {
+    await recusa(await soLogo(dados), 400);
+  }
+  await recusa(await soLogo({}, null), 400);
+  const body = new FormData();
+  body.append("requestId", randomUUID());
+  body.append("requestId", randomUUID());
+  body.append("logo", new Blob([await foto(20, 20).png().toBuffer()], { type: "image/png" }), "logo.png");
+  await recusa(await solicitar("/pedidos", { method: "POST", body }), 400);
+  assert.deepEqual(await listar(), []);
+});
+
+test("logo normalizada deduplica após reinício, mesmo no limite e com outro requestId", async t => {
+  const { soLogo, listar, subir } = await iniciar(t, { limitePorHora: 1 });
+  const requestId = randomUUID();
+  const a = await foto(200, 140).png({ compressionLevel: 0 }).toBuffer();
+  const b = await foto(200, 140).withExif({ IFD0: { Artist: "Outro teste" } }).png().toBuffer();
+  assert.notDeepEqual(a, b);
+  const respostas = await Promise.all([soLogo({ requestId }, a), soLogo({}, b)]);
+  assert.deepEqual(respostas.map(r => r.status).sort(), [200, 201]);
+  const [recibo, outro] = await Promise.all(respostas.map(r => r.json()));
+  assert.deepEqual(recibo, outro);
+  await subir();
+  assert.deepEqual(await (await soLogo({ requestId }, b)).json(), recibo);
+  assert.deepEqual(await (await soLogo({}, a)).json(), recibo);
+  await recusa(await soLogo(), 429);
+  assert.equal((await listar()).length, 1);
+});
+
+test("pedido pendente há mais de uma hora não é gerado novamente e preserva sua reserva", async t => {
+  const { soLogo, enviar, dataDir, listar, atualizar, subir } = await iniciar(t);
+  const requestId = randomUUID(), reserva = randomUUID();
+  const recibo = await (await soLogo({ requestId })).json();
+  const arquivo = path.join(dataDir, "natal", createHash("sha256").update(requestId).digest("hex"), "pedido.json");
+  const pedido = JSON.parse(await fs.readFile(arquivo, "utf8"));
+  pedido.criadoEm = new Date(Date.now() - 7200000).toISOString();
+  await fs.writeFile(arquivo, JSON.stringify(pedido));
+  await subir();
+  assert.deepEqual(await (await soLogo()).json(), recibo);
+  assert.equal((await atualizar(recibo.codigo, "processando", reserva)).status, 200);
+  await subir();
+  assert.deepEqual(await (await soLogo()).json(), recibo);
+  await recusa(await enviar(), 409);
+  await recusa(await atualizar(recibo.codigo, "pronto", randomUUID()), 409);
+  assert.equal((await listar()).length, 1);
+  assert.equal((await atualizar(recibo.codigo, "pronto", reserva)).status, 200);
+  assert.deepEqual(await (await soLogo({ requestId })).json(), recibo);
+  assert.equal((await soLogo()).status, 201);
+});
+
+test("guarda só logo normalizada e dados mínimos, sem expor a fila publicamente", async t => {
+  const { enviar, admin, listar, solicitar, dataDir } = await iniciar(t);
+  const requestId = randomUUID();
+  const resposta = await enviar({ requestId });
+  assert.equal(resposta.status, 201);
+  const recibo = await resposta.json();
+  const { codigo } = recibo;
+  assert.deepEqual(recibo, { ok: true, codigo });
+  assert.match(codigo, /^NT-[A-F0-9]{10}$/);
+  assert.deepEqual(await fs.readdir(dataDir), ["natal"]);
+  await recusa(await solicitar("/pedidos/" + codigo), 404);
+  await recusa(await solicitar("/admin/pedidos"), 401);
+  await recusa(await admin("", null, "cliente"), 403);
+  await recusa(await admin("/" + codigo + "/logo", null, "cliente"), 403);
+  await recusa(await admin("/" + codigo + "/status", { status: "pronto" }, "cliente"), 403);
+  const img = await admin("/" + codigo + "/logo");
+  assert.equal(img.headers.get("content-type"), "image/png");
+  assert.match(img.headers.get("cache-control"), /no-store/);
+  const png = Buffer.from(await img.arrayBuffer());
+  const info = await sharp(png).metadata();
+  assert.equal(info.format, "png");
+  assert.equal(info.hasAlpha, true);
+  assert.equal(info.exif, undefined);
+  assert.equal(info.width, 2048);
+  const [p] = await listar();
+  assert.equal(new Date(p.criadoEm).toISOString(), p.criadoEm);
+  assert.deepEqual(p, { nome: "Mercado Exemplo", ramo: "Supermercado", whatsapp: "5511900001234", codigo,
+    criadoEm: p.criadoEm, status: "recebido", sha256: createHash("sha256").update(png).digest("hex") });
+  const pasta = path.join(dataDir, "natal", createHash("sha256").update(requestId).digest("hex"));
+  await fs.writeFile(path.join(pasta, "logo.png"), "alterada");
+  await recusa(await admin("/" + codigo + "/logo"), 500);
+});
+
+test("aceita JPEG e WebP com DDD local e recusa formato falso, imagem enorme e campos inválidos", async t => {
+  const { enviar, listar } = await iniciar(t);
+  for (const tipo of ["jpeg", "webp"]) {
+    const img = await foto(150, 90)[tipo]().toBuffer();
+    const r = await enviar({ nome: tipo, whatsapp: "11 3333-0000" }, img, "image/" + tipo);
+    assert.equal(r.status, 201);
+  }
+  await recusa(await enviar({}, Buffer.from("não é uma imagem")), 422);
+  await recusa(await enviar({}, await foto(20, 20).jpeg().toBuffer()), 422);
+  await recusa(await enviar({}, await foto(4700, 4300).png().toBuffer()), 422);
+  await recusa(await enviar({}, Buffer.alloc(8 * 1024 * 1024 + 1)), 413);
+  await recusa(await enviar({}, null), 400);
+  await recusa(await enviar({ nome: "abc\u202edef" }), 400);
+  await recusa(await enviar({ ramo: "a".repeat(61) }), 400);
+  await recusa(await enviar({ whatsapp: "000" }), 400);
+  await recusa(await enviar({ requestId: "../x" }), 400);
+  await recusa(await enviar({ status: "pronto" }), 400);
+  const lista = await listar();
+  assert.deepEqual(lista.map(p => p.nome), ["jpeg", "webp"]);
+  assert.equal(lista[0].whatsapp, "551133330000");
+});
+
+test("reenvio simultâneo, reinício e duplicata de outra aba não criam geração extra", async t => {
+  const { enviar, subir, listar } = await iniciar(t, { limitePorHora: 1 });
+  const requestId = randomUUID();
+  const respostas = await Promise.all([enviar({ requestId }), enviar({ requestId })]);
+  assert.deepEqual(respostas.map(r => r.status).sort(), [200, 201]);
+  const [a, b] = await Promise.all(respostas.map(r => r.json()));
+  assert.deepEqual(a, b);
+  await subir();
+  assert.deepEqual(await (await enviar({ requestId })).json(), a);
+  assert.deepEqual(await (await enviar({ nome: "mercado exemplo" })).json(), a);
+  await recusa(await enviar({ requestId, nome: "Outra loja" }), 409);
+  await recusa(await enviar({ requestId }, await foto(20, 20).png().toBuffer()), 409);
+  await recusa(await enviar({ nome: "Outra loja" }), 429);
+  assert.equal((await listar()).length, 1);
+});
+
+test("dois PCs só conseguem uma reserva, mantida após erro e reinício. Pronto é terminal", async t => {
+  const { enviar, listar, atualizar, subir } = await iniciar(t);
+  const { codigo } = await (await enviar()).json();
+  const chaves = [randomUUID(), randomUUID()];
+  await recusa(await atualizar(codigo, "processando"), 400);
+  await recusa(await atualizar(codigo, "pronto", chaves[0]), 409);
+  const rr = await Promise.all(chaves.map(chave => atualizar(codigo, "processando", chave)));
+  assert.deepEqual(rr.map(r => r.status).sort(), [200, 409]);
+  const dono = chaves[rr.findIndex(r => r.ok)], outro = chaves.find(x => x !== dono);
+  assert.deepEqual(await (await atualizar(codigo, "processando", dono)).json(), { ok: true });
+  assert.equal((await atualizar(codigo, "erro", dono)).status, 200);
+  await subir();
+  const [registro] = await listar();
+  assert.equal(registro.status, "erro");
+  assert.equal(Object.hasOwn(registro, "reserva"), false);
+  await recusa(await atualizar(codigo, "processando", outro), 409);
+  assert.equal((await atualizar(codigo, "processando", dono)).status, 200);
+  await recusa(await atualizar(codigo, "pronto", outro), 409);
+  assert.equal((await atualizar(codigo, "pronto", dono)).status, 200);
+  await subir();
+  assert.deepEqual(await listar(), []);
+  assert.equal((await atualizar(codigo, "pronto", dono)).status, 200);
+  await recusa(await atualizar(codigo, "processando", dono), 409);
+  await recusa(await atualizar("NT-INVALIDO", "processando", dono), 404);
+});
+
+test("o limite por IP também vale para formulários recusados", async t => {
+  const { solicitar } = await iniciar(t);
+  for (let i = 0; i < 13; i++) {
+    await recusa(await solicitar("/pedidos", { method: "POST", body: "x" }), i < 12 ? 415 : 429);
+  }
+});
+
+test("interrompe upload parado e libera a capacidade do servidor", async t => {
+  const { origem, enviar } = await iniciar(t, { prazoEnvioMs: 150 });
+  const req = http.request(origem + "/pedidos", { method: "POST",
+    headers: { "Content-Type": "multipart/form-data; boundary=limite" } });
+  req.write("--limite\r\n");
+  const [res] = await once(req, "response");
+  req.destroy();
+  assert.equal(res.statusCode, 408);
+  assert.equal((await enviar()).status, 201);
+});
