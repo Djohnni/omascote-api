@@ -4,6 +4,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { createHash, randomUUID } = require("node:crypto");
 const { once } = require("node:events");
+const { setTimeout: esperar } = require("node:timers/promises");
 const fs = require("node:fs/promises");
 const http = require("node:http");
 const path = require("node:path");
@@ -290,4 +291,99 @@ test("interrompe upload parado e libera a capacidade do servidor", async t => {
   req.destroy();
   assert.equal(res.statusCode, 408);
   assert.equal((await enviar()).status, 201);
+});
+
+async function ate(condicao) {
+  const prazo = Date.now() + 5000;
+  while (!condicao()) {
+    assert.ok(Date.now() < prazo, "Tempo excedido ao aguardar o estado da fila.");
+    await esperar(10);
+  }
+}
+
+// Só falta o delimitador final de cada formulário. Assim podemos ocupar as
+// vagas e liberá-las uma a uma sem depender da velocidade do disco ou do Sharp.
+async function lote(t, quantidade, opcoes = {}) {
+  const entradas = [], envios = [];
+  const api = await iniciar(t, { ip(req) {
+    entradas.push(req);
+    return req.ip;
+  }, ...opcoes });
+  t.after(() => envios.forEach(envio => envio.abortar()));
+  for (let i = 0; i < quantidade; i++) {
+    const logo = await foto(30 + i, 36).png().toBuffer();
+    const req = http.request(api.origem + "/pedidos", {
+      method: "POST", headers: { "Content-Type": "multipart/form-data; boundary=lote" }
+    });
+    const resposta = new Promise(resolve => {
+      req.once("error", () => resolve(null));
+      req.once("response", res => {
+        const partes = [];
+        res.on("data", x => partes.push(x));
+        res.on("end", () => resolve({ status: res.statusCode, headers: res.headers,
+          dados: JSON.parse(Buffer.concat(partes)) }));
+      });
+    });
+    req.write('--lote\r\nContent-Disposition: form-data; name="requestId"\r\n\r\n' + randomUUID() + '\r\n' +
+      '--lote\r\nContent-Disposition: form-data; name="logo"; filename="marca.png"\r\nContent-Type: image/png\r\n\r\n');
+    req.write(logo);
+    envios.push({ resposta, abortar: () => req.destroy(),
+      concluir() { req.end("\r\n--lote--\r\n"); return resposta; } });
+    await ate(() => entradas.length === i + 1);
+  }
+  await ate(() => entradas.slice(0, 10).every(req => req.readableFlowing === true));
+  return { ...api, entradas, envios };
+}
+
+test("20 clientes na mesma rede: dez envios ativos, dez aguardando sem leitura, ordem FIFO", async t => {
+  const { entradas, envios, listar } = await lote(t, 20);
+  const codigos = new Set();
+  for (let i = 0; i < 10; i++) {
+    assert.ok(entradas.slice(10 + i).every(req => req.readableFlowing === false && !req.file && !req.body));
+    const res = await envios[i].concluir();
+    assert.equal(res.status, 201);
+    codigos.add(res.dados.codigo);
+    await ate(() => entradas[10 + i].readableFlowing === true);
+  }
+  for (const res of await Promise.all(envios.slice(10).map(x => x.concluir()))) {
+    assert.equal(res.status, 201);
+    codigos.add(res.dados.codigo);
+  }
+  assert.equal(codigos.size, 20);
+  assert.equal((await listar()).length, 20);
+});
+
+test("desistir durante a espera ou no upload cede a vaga ao próximo sem gerar pedido", async t => {
+  const { entradas, envios, listar, soLogo } = await lote(t, 12);
+  envios[10].abortar();
+  await ate(() => entradas[10].destroyed);
+  envios[3].abortar();
+  await ate(() => entradas[11].readableFlowing === true);
+  assert.equal((await envios[11].concluir()).status, 201);
+  assert.equal((await soLogo()).status, 201);
+  assert.equal((await listar()).length, 2);
+});
+
+test("espera expirada sinaliza reenvio automático e não retém a vaga", async t => {
+  const { envios, listar, soLogo } = await lote(t, 11, { prazoFilaMs: 200 });
+  const res = await envios[10].resposta;
+  assert.equal(res.status, 503);
+  assert.equal(res.headers["retry-after"], "3");
+  assert.equal(res.dados.code, "NATAL_FILA");
+  assert.equal(res.dados.retryAfter, 3);
+  assert.deepEqual(await listar(), []);
+  assert.equal((await envios[5].concluir()).status, 201);
+  assert.equal((await soLogo()).status, 201);
+});
+
+test("repetição em lote devolve o mesmo código sem duplicar a produção", async t => {
+  const { soLogo, listar } = await iniciar(t);
+  const dados = { requestId: randomUUID() };
+  const bytes = await foto(64, 64).png().toBuffer();
+  const respostas = await Promise.all(Array.from({ length: 20 }, () => soLogo(dados, bytes)));
+  assert.equal(respostas.filter(res => res.status === 201).length, 1);
+  assert.equal(respostas.filter(res => res.status === 200).length, 19);
+  const codigos = await Promise.all(respostas.map(async r => (await r.json()).codigo));
+  assert.equal(new Set(codigos).size, 1);
+  assert.equal((await listar()).length, 1);
 });

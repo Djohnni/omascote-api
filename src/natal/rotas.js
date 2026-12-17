@@ -1,8 +1,11 @@
 "use strict";
 
 const { createHash, randomBytes } = require("node:crypto");
+const { createWriteStream } = require("node:fs");
 const fs = require("node:fs/promises");
+const os = require("node:os");
 const path = require("node:path");
+const { pipeline } = require("node:stream/promises");
 const { promisify } = require("node:util");
 const express = require("express");
 const multer = require("multer");
@@ -10,6 +13,8 @@ const sharp = require("sharp");
 
 const MB = 1024 * 1024;
 const LIMITE_LOGO = 8 * MB;
+const VAGAS = 10;
+const MAX_ESPERA = 40;
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const CODIGO = /^NT-[A-F0-9]{10}$/;
 const FORMATOS = new Map([["image/jpeg", "jpeg"], ["image/png", "png"], ["image/webp", "webp"]]);
@@ -79,22 +84,68 @@ async function imagem(file) {
   }
 }
 
-function createNatalRouter({ dataDir, auth, isAdmin, ip, limitePorHora = 30, prazoEnvioMs = 90_000 }) {
+function createNatalRouter({ dataDir, auth, isAdmin, ip, limitePorHora = 30,
+  prazoEnvioMs = 90_000, prazoFilaMs = 30_000 }) {
   if (!Number.isSafeInteger(limitePorHora) || limitePorHora < 0 ||
+      !Number.isSafeInteger(prazoFilaMs) || prazoFilaMs < 1 ||
       !Number.isSafeInteger(prazoEnvioMs) || prazoEnvioMs < 1) throw new TypeError("Limites de Natal inválidos.");
   const router = express.Router();
   const base = path.resolve(dataDir, "natal");
   const porCodigo = new Map(), porId = new Map(), limites = new Map();
   let iniciado = false, fila = Promise.resolve(), enviando = 0;
 
-  const upload = promisify(multer({
-    storage: multer.memoryStorage(),
-    // O parser sinaliza o limite ao atingir o último byte.
-    limits: { files: 1, fields: 4, fieldSize: 320, fieldNameSize: 32, parts: 6, fileSize: LIMITE_LOGO + 1 }
-  }).single("logo"));
+  // Set mantém a ordem de chegada e permite tirar um celular desconectado da fila.
+  // O corpo não é consumido até obter vaga. A sessão em espera não guarda a logo na RAM.
+  const espera = new Set();
+  async function aguardar(req, res) {
+    if (enviando < VAGAS) {
+      enviando++;
+      return true;
+    }
+    exigir(espera.size < MAX_ESPERA, 503, "Aguardando vaga para enviar a logo.");
+    req.pause();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        retirar();
+        reject(new Falha(503, "Aguardando vaga para enviar a logo."));
+      }, prazoFilaMs);
+      function retirar() {
+        clearTimeout(timer);
+        espera.delete(admitir);
+        req.off("aborted", cancelar);
+        res.off("close", cancelar);
+      }
+      function cancelar() { retirar(); resolve(false); }
+      function admitir() { retirar(); resolve(true); }
+      espera.add(admitir);
+      req.once("aborted", cancelar);
+      res.once("close", cancelar);
+    });
+  }
 
-  async function receber(req, res) {
-    let timer;
+  function liberar() {
+    const proximo = espera.values().next().value;
+    if (proximo) proximo(); // Transfere a vaga sem abrir espaço para furar a fila.
+    else enviando--;
+  }
+
+  async function receber(req, res, destino) {
+    let timer, escrita;
+    const cancelar = new AbortController();
+    const upload = promisify(multer({
+      // Limitar o uso de memória com dez logos grandes. O arquivo temporário é
+      // privado e removido no finally da rota, inclusive em erro de validação.
+      storage: {
+        _handleFile(_req, file, concluir) {
+          const saida = createWriteStream(destino, { flags: "wx", mode: 0o600 });
+          escrita = pipeline(file.stream, saida, { signal: cancelar.signal }).then(
+            () => concluir(null, { path: destino, size: saida.bytesWritten }), concluir);
+        },
+        _removeFile(_req, _file, concluir) { concluir(null); }
+      },
+      // O parser sinaliza o limite ao atingir o último byte.
+      limits: { files: 1, fields: 4, fieldSize: 320, fieldNameSize: 32, parts: 6, fileSize: LIMITE_LOGO + 1 }
+    }).single("logo"));
     const expiracao = new Promise((_, rejeitar) => {
       timer = setTimeout(() => {
         res.set("Connection", "close");
@@ -111,6 +162,8 @@ function createNatalRouter({ dataDir, auth, isAdmin, ip, limitePorHora = 30, pra
       throw new Falha(400, "Confira o formulário e envie uma única logo.");
     } finally {
       clearTimeout(timer);
+      cancelar.abort();
+      await escrita;
     }
   }
 
@@ -141,14 +194,22 @@ function createNatalRouter({ dataDir, auth, isAdmin, ip, limitePorHora = 30, pra
     return tarefa;
   }
 
-  function limitar(origem) {
+  function limitar(origem, res) {
     const agora = Date.now();
     for (const [chave, limite] of limites) if (limite.ate <= agora) limites.delete(chave);
     if (!limites.has(origem)) {
       exigir(limites.size < 5000, 429, "Muitos envios. Aguarde um pouco.");
-      limites.set(origem, { n: 0, ate: agora + 15 * 60 * 1000 });
+      limites.set(origem, { n: 0, invalidos: 0, ate: agora + 15 * 60 * 1000 });
     }
-    exigir(++limites.get(origem).n <= 12, 429, "Muitos envios. Aguarde alguns minutos e tente novamente.");
+    const limite = limites.get(origem);
+    // Clientes em uma mesma rede podem enviar juntos. Recusas por fila cheia
+    // não gastam as tentativas do cliente e formulários inválidos continuam limitados.
+    exigir(limite.n < 30 && limite.invalidos < 12, 429, "Muitos envios. Aguarde alguns minutos e tente novamente.");
+    limite.n++;
+    res.once("finish", () => {
+      if (res.statusCode === 503) limite.n--;
+      else if (res.statusCode >= 400 && res.statusCode < 500) limite.invalidos++;
+    });
   }
 
   async function criar(dados, file) {
@@ -211,20 +272,26 @@ function createNatalRouter({ dataDir, auth, isAdmin, ip, limitePorHora = 30, pra
   });
 
   router.post("/pedidos", rota(async (req, res) => {
-    limitar(ip(req) || req.ip || "local");
+    limitar(ip(req) || req.ip || "local", res);
     exigir(req.is("multipart/form-data"), 415, "Envie o formulário com a logo.");
     exigir(Number(req.get("content-length") || 0) <= LIMITE_LOGO + 65536, 413, "A logo pode ter até 8 MB.");
-    exigir(enviando < 2, 503, "Há outros envios em andamento. Tente novamente em instantes.");
-    enviando++;
+    if (!await aguardar(req, res)) return;
+    let temporario;
     try {
-      await receber(req, res);
+      temporario = await fs.mkdtemp(path.join(os.tmpdir(), "natal-logo-"));
+      if (req.destroyed || res.destroyed) return;
+      await receber(req, res, path.join(temporario, "logo"));
       exigir(req.file?.size, 400, "Selecione a logo da empresa.");
       exigir(FORMATOS.has(req.file.mimetype), 415, "Use JPG, PNG ou WebP.");
       const dados = ficha(req.body);
-      const resultado = await exclusivo(() => criar(dados, req.file));
+      // Só uma leitura, normalização via Sharp e persistência por vez.
+      const resultado = await exclusivo(async () => criar(dados, {
+        mimetype: req.file.mimetype, buffer: await fs.readFile(req.file.path)
+      }));
       res.status(resultado.criado ? 201 : 200).json({ ok: true, codigo: resultado.codigo });
     } finally {
-      enviando--;
+      liberar();
+      if (temporario) await fs.rm(temporario, { recursive: true, force: true, maxRetries: 3 });
     }
   }));
 
@@ -270,7 +337,12 @@ function createNatalRouter({ dataDir, auth, isAdmin, ip, limitePorHora = 30, pra
 
   router.use((req, res) => res.status(404).json({ ok: false, error: "Página não encontrada." }));
   router.use((err, req, res, next) => {
+    if (res.destroyed) return;
     if (res.headersSent) return next(err);
+    if (err instanceof Falha && err.status === 503) {
+      res.set({ "Retry-After": "3", "Connection": "close" });
+      return res.status(503).json({ ok: false, code: "NATAL_FILA", retryAfter: 3, error: err.message });
+    }
     if (err instanceof Falha) return res.status(err.status).json({ ok: false, error: err.message });
     if (err.status === 400 || err.status === 413 || err.status === 415) {
       return res.status(err.status).json({ ok: false, error: "Dados inválidos." });
