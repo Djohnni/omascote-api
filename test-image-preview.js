@@ -1,0 +1,194 @@
+"use strict";
+const assert = require("node:assert/strict");
+const test = require("node:test");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const sharp = require("sharp");
+const jwt = require("jsonwebtoken");
+const { injectRequest } = require("./test-support/inject-request");
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "preview-checkout-"));
+Object.assign(process.env, { NODE_ENV: "test", OMASCOTE_DATA_DIR: dir, JWT_SECRET: "local-preview-test-secret-only",
+  BOT_ADMIN_WHATSAPP: "11990000011", MP_ACCESS_TOKEN: "TEST-LOCAL-PREVIEW",
+  MP_WEBHOOK_SECRET: "test-preview-only", RADAR_ENABLED: "false", WEEKLY_PLANS_ENABLED: "false",
+  IMAGE_PREVIEW_CHECKOUT: "true", PLAYER_CREST_CLOUD_ENABLED: "false" });
+delete process.env.DATABASE_URL;
+delete process.env.POSTGRES_URL;
+delete process.env.RADAR_DATABASE_EMBEDDED_PATH;
+
+const gateway = new Map();
+const nativeFetch = global.fetch;
+global.fetch = async (input, options = {}) => {
+  const url = String(input);
+  if (url === "https://api.mercadopago.com/v1/orders" && options.method === "POST") {
+    const data = JSON.parse(options.body);
+    const n = gateway.size + 1001;
+    const order = { ...data, id: "ORD-" + n, status: "action_required", country_code: "BRA",
+      transactions: { payments: [{ id: "PAY-" + n, amount: data.total_amount, status: "action_required",
+        payment_method: { id: "pix", type: "bank_transfer", qr_code: "TEST-COPY", qr_code_base64: "UVI=" } }] } };
+    gateway.set(order.id, order);
+    return Response.json(order, { status: 201 });
+  }
+  if (url.startsWith("https://api.mercadopago.com/v1/orders/")) return Response.json(gateway.get(url.split("/").at(-1)));
+  throw Error("unexpected network");
+};
+const { app, __mpOrdersV2Test } = require("./server");
+let local;
+test.after(async () => {
+  if (local) await new Promise(resolve=>local.close(resolve));
+  global.fetch = nativeFetch;
+  fs.rmSync(dir, {recursive:true, force:true, maxRetries:5});
+});
+const bot = jwt.sign({ whatsapp:process.env.BOT_ADMIN_WHATSAPP }, process.env.JWT_SECRET);
+const request = (token, method, endpoint, extra={}) => injectRequest(app, {
+  method, path:endpoint, remoteAddress:"198.18.0.2", ...extra,
+  headers: { ...(token ? {Authorization:"Bearer " + token} : {}), ...extra.headers }
+});
+const post = (token, endpoint, json={}) => request(token, "POST", endpoint, {json});
+async function get(token, endpoint) {
+  const res = await nativeFetch("http://127.0.0.1:" + local.address().port + endpoint, {
+    headers:token ? { Authorization:"Bearer " + token } : {}
+  });
+  const body=Buffer.from(await res.arrayBuffer());
+  const text=body.toString();
+  return {status:res.status,body,text,json:res.headers.get('content-type')?.includes("json") ? JSON.parse(text) : null};
+}
+async function guest(appMode=false) {
+  const {json} = await request(null,"POST","/auth/visitor-art-bonus",{
+    headers:appMode ? {"X-Omascote-App-Mode":"app"} : {}, json:{browser_key:crypto.randomBytes(32).toString("hex")}
+  });
+  assert.equal(json.tester_image_bonus.remaining,0);
+  return json.token;
+}
+let original;
+test.before(async () => {
+  await new Promise(resolve=>{local=app.listen(0,"127.0.0.1",resolve);});
+  original = await sharp({create:{width:800,height:1200,channels:3,background:"#799cac"}}).png().toBuffer();
+});
+const submit = (token, id, mode="image", extra={}) => request(token,"POST","/pedidos",{
+  headers:jwt.decode(token).app_visitor_session ? {"X-Omascote-App-Mode":"app"} : {},
+  multipart:{fields:{flyer_tipo:"escudo3d",rodada:"Escudo 3D", data:"Escudo 3D",client_request_id:id,
+    art_credit_checkout:"1",image_price_version:"gmail2",delivery_mode:mode,
+    fields_json:JSON.stringify({delivery_mode:mode,sport:"Futebol"}), ...extra},
+    files:[{field:"escudo1",filename:"escudo.png",contentType:"image/png",data:original}]}
+});
+async function upload(id) {
+  const response = await request(bot,"POST","/bot/pedidos/"+id+"/upload-resultado",{
+    multipart:{fields:{},files:[{field:"resultado",filename:"resultado.png",contentType:"image/png",data:original}]}
+  });
+  assert.equal(response.status,200,response.text);
+}
+test("guest can inspect a protected image before Pix, receive the exact original once paid, and retry safely",async () => {
+  const token = await guest();
+  const expired = await submit(token,"legacy_request_0001","image",{image_bonus_required:"1"});
+  assert.equal(expired.status,409);
+  const created = await submit(token,"preview_request_001");
+  assert.equal(created.status,200,created.text);
+  const id=created.json.pedido_id;
+  const url="/pedidos/"+id;
+  assert.equal(created.json.pagamento_pendente,true);
+  assert.equal(created.json.requer_pix_antes_criacao,false);
+  assert.equal(created.json.valor_pendente,5.9);
+  assert.equal((await submit(token,"preview_request_001")).json.pedido_id,id);
+  assert.equal((await post(token,url+"/gerar-pix")).status,409);
+  assert.equal(gateway.size,0);
+  assert.ok((await get(bot,"/bot/pedidos/novos")).text.includes(id));
+  await upload(id);
+  const order=(await get(token,"/meus-pedidos")).json.pedidos[0];
+  assert.ok(order.imagem_url);
+  assert.equal(order.pode_baixar,false);
+  assert.equal(order.pode_pedir_ajuste,false);
+  assert.equal((await get(null,url+"/preview")).status,403);
+  const preview=await get(null,new URL(order.imagem_url).pathname+new URL(order.imagem_url).search);
+  assert.equal(preview.status,200,preview.text.slice(0,100));
+  const meta=await sharp(preview.body).metadata();
+  assert.equal(meta.format,"jpeg");
+  assert.ok(meta.width<=480);
+  assert.ok((await sharp(preview.body).stats()).channels[0].min<60);
+  for(const action of ["aprovar","solicitar-ajuste","download-ticket"]) {
+    assert.equal((await post(token,url+"/"+action,{motivo:"outra cor"})).status,403,action);
+  }
+  for(const action of ["download-resultado","zip"]) assert.equal((await get(token,url+"/"+action)).status,403);
+  const pix=await post(token,url+"/gerar-pix");
+  assert.equal(pix.status,200,pix.text);
+  assert.equal((await post(token,url+"/pagar-com-saldo")).status,409);
+  const orderPix=gateway.get(pix.json.order_id);
+  orderPix.status="processed";
+  orderPix.total_paid_amount=orderPix.total_amount;
+  Object.assign(orderPix.transactions.payments[0],{status:"processed",status_detail:"accredited",paid_amount:orderPix.total_amount});
+  await __mpOrdersV2Test.processarOrderV2(orderPix.id,{source:"test"});
+  await __mpOrdersV2Test.processarOrderV2(orderPix.id,{source:"test"});
+  const paid=(await get(token,"/meus-pedidos")).json.pedidos[0];
+  assert.equal(paid.pagamento_pendente,false);
+  assert.equal(paid.status,"pronto");
+  assert.equal((await get(token,"/me")).json.saldo_extra,0);
+  assert.equal((await post(token,url+"/aprovar")).status,200);
+  const result=await get(token,url+"/download-resultado");
+  assert.equal(result.status,200,result.text.slice(0,100));
+  assert.ok(result.body.equals(original));
+  assert.ok(!(await get(bot,"/bot/pedidos/novos")).text.includes(id));
+});
+
+test("Android keeps video prepayment and allows a separate image preview",async () => {
+  const token=await guest(true);
+  const video=await submit(token,"preview_video_app_001","image_video");
+  assert.equal(video.status,200,video.text);
+  assert.equal(video.json.requer_pix_antes_criacao,true);
+  assert.equal(video.json.valor_pendente,18.9);
+  const image=await submit(token,"preview_image_app_001");
+  assert.equal(image.status,200,image.text);
+  assert.equal(image.json.requer_pix_antes_criacao,false);
+  const jobs=await get(bot,"/bot/pedidos/novos");
+  assert.ok(jobs.text.includes(image.json.pedido_id));
+  assert.ok(!jobs.text.includes(video.json.pedido_id));
+});
+
+test("a paid image credit is spent only on explicit unlock, including a repeated click", async () => {
+  const token=await guest(true);
+  const profile=(await get(token,"/me")).json.perfil_id;
+  const {createArtCreditsStore}=require("./src/billing/art-credits");
+  const credits=createArtCreditsStore({dataDir:dir, writeJsonAtomic:(name,data)=>fs.writeFileSync(name,JSON.stringify(data))});
+  const owner="profile:"+profile;
+  credits.grantImages({owner,requestId:crypto.randomUUID(),quantity:2,actor:"fixture"});
+  const created=await submit(token,"preview_credit_app_001");
+  assert.equal(created.status,200,created.text);
+  const id=created.json.pedido_id;
+  const url="/pedidos/"+id;
+  assert.equal(credits.balance(owner).image,2);
+  assert.equal((await post(token,url+"/pagar-com-saldo",{metodo:"credito"})).status,409);
+  await upload(id);
+  assert.equal(credits.balance(owner).image,2);
+  const orders=(await get(token,"/meus-pedidos")).json.pedidos;
+  assert.equal(orders[0].pode_usar_credito,true);
+  const unlock=()=>post(token,url+"/pagar-com-saldo",{metodo:"credito"});
+  const payments=await Promise.all([unlock(),unlock()]);
+  for(const result of payments)assert.equal(result.status,200,result.text);
+  assert.equal(credits.balance(owner).image,1);
+  assert.equal((await post(token,url+"/gerar-pix")).status,400);
+  assert.equal((await post(token,url+"/aprovar")).status,200);
+  assert.ok((await get(token,url+"/download-resultado")).body.equals(original));
+});
+
+test("balance stays untouched until unlock, no second charge, no cross-account access",async () => {
+  const signed=await post(null,"/auth/entrar",{whatsapp:"teste-preview@example.com",senha:"senha-simulada",nome_time:"Teste"});
+  assert.equal(signed.status,200,signed.text);
+  const token=signed.json.token;
+  const owner=jwt.decode(token).whatsapp;
+  const filename=path.join(dir,"clientes.json");
+  const customers=JSON.parse(fs.readFileSync(filename));
+  customers[owner].saldo_extra=12;
+  fs.writeFileSync(filename,JSON.stringify(customers));
+  const created=await submit(token,"preview_saldo_001");
+  assert.equal(created.status,200,created.text);
+  const id=created.json.pedido_id;
+  const url="/pedidos/"+id;
+  await upload(id);
+  assert.equal((await get(token,"/me")).json.saldo_extra,12);
+  assert.equal((await post(await guest(),url+"/pagar-com-saldo")).status,404);
+  const pay=()=>post(token,url+"/pagar-com-saldo",{metodo:"saldo"});
+  for(const res of await Promise.all([pay(),pay()]))assert.equal(res.status,200,res.text);
+  assert.equal((await get(token,"/me")).json.saldo_extra,6.10);
+  assert.equal((await get(token,url+"/info")).json.pagamento_pendente,false);
+});

@@ -59,7 +59,11 @@ test("pagamento, exclusão do PC, ajuste e retomada sem uma nova geração", asy
   await Promise.all([queue.tick(), queue.tick()]);
   assert.equal(storage.readStatus(base), "pronto");
   const preview = await sharp(path.join(base, "preview_ia4tube.jpg")).metadata();
-  assert.equal(preview.width, 520);
+  assert.equal(preview.width, 439);
+  assert.equal(preview.height, 780);
+  assert.equal(preview.format, "jpeg");
+  const protectedPixels = await sharp(path.join(base, "preview_ia4tube.jpg")).stats();
+  assert.ok(protectedPixels.channels[0].min < 45, "visible dark lettering on a solid background");
   assert.equal((await sharp(path.join(base, "resultado_final.png")).metadata()).format, "png");
   queue.enqueue(base, storage.readOrder(base));
   assert.equal(fs.readdirSync(dir).length, 0);

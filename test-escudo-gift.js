@@ -5,6 +5,8 @@ const path = require('node:path');
 const os = require('node:os');
 const jwt = require('jsonwebtoken');
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omascote-gift-test-'));
+// Legacy campaign and prepayment contracts for rollback. New orders are covered in test-image-preview.js.
+process.env.IMAGE_PREVIEW_CHECKOUT = "false";
 process.env.OMASCOTE_DATA_DIR = dataDir;
 process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = 'local-escudo-gift-test-secret-only';

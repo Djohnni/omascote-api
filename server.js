@@ -164,6 +164,8 @@ const playerCrestQueue = playerCrest.createQueue({
     ? { ok: false, waiting: true } : verificarAutorizacaoPedidoPlano(base, order),
   onFailure: registrarFalhaImagemJogador
 });
+const imagePreview = require("./src/orders/image-preview");
+const previewCheckout = process.env.IMAGE_PREVIEW_CHECKOUT !== "false";
 const regularImageBonusStore = createTesterBonusStore({ dataDir: DATA_DIR });
 const artCreditStore = createArtCreditsStore({ dataDir: DATA_DIR, writeJsonAtomic });
 const visitorImageBonusStore = createTesterBonusStore({
@@ -1790,7 +1792,7 @@ function atualizarStatusLocalOrderV2(attempt, estado) {
 }
 
 function registrarBonusPrimeiraCompraOrderV2(attempt, item, estado, confirmadoEm) {
-  if (attempt.flow !== "individual") return;
+  if (attempt.flow !== "individual" || imagePreview.isPreview(item.pedido)) return;
   const valorBonus = calcularBonusPrimeiraCompraSeguro(item.pedido, {
     transaction_amount: estado.payment_amount || estado.total_amount,
     metadata: {}
@@ -2248,6 +2250,16 @@ function aplicarDadosPixOrderV2(attempt, order, ledger) {
 }
 
 async function criarOuReutilizarOrderV2Locked({ ownerId, flow, itens, batchId = "" }) {
+  // Re-read under the same lock used for credit redemption and Pix confirmation.
+  for (const item of itens) {
+    if (!imagePreview.isPreview(item.pedido)) continue;
+    item.pedido = readPedido(item.base);
+    if (!imagePreview.isPreview(item.pedido) || !item.pedido.pagamento_pendente ||
+        !imagePreview.ready(item.base) || readOrderStatus(item.base) !== "pronto" ||
+        item.pedido.resgate_em_andamento) {
+      throw criarErroMpOrdersV2("PREVIEW_NOT_PAYABLE", "Confira a prévia e o pagamento em Meus pedidos.", { status: 409 });
+    }
+  }
   if (!MP_ORDERS_V2_CREATE_ENABLED) {
     throw criarErroMpOrdersV2(
       "MP_ORDERS_V2_CREATE_DISABLED",
@@ -2739,6 +2751,8 @@ function testerBonusCustomerKey(cliente, fallback = "") {
 }
 
 function testerBonusSummary(cliente, fallback = "") {
+  // Historical grants stay in the ledger for authorization of previously delivered orders.
+  if (previewCheckout) return { granted: false, active: false, limit: 0, remaining: 0, available: 0, used: 0, reserved: 0, consumed: 0 };
   try {
     const summary = testerBonusStore.getSummary(testerBonusCustomerKey(cliente, fallback));
     if ((cliente?.tester_bonus_customer_key || cliente?.gmail_image_bonus_grant_id || cliente?.visitor_bonus_customer_key) && !summary.granted) {
@@ -3124,7 +3138,7 @@ function decidirPagamentoAntesDaCriacao({
 }
 
 function pedidoAguardandoPagamentoParaCriacao(pedido) {
-  if (!pedido) return false;
+  if (!pedido || imagePreview.isPreview(pedido)) return false;
   return (
     (
       pedido.pagamento_previo_obrigatorio === true ||
@@ -3137,6 +3151,7 @@ function pedidoAguardandoPagamentoParaCriacao(pedido) {
 
 function liberarPedidoAposPagamento(base, pedido) {
   const regularizacaoPlano = pedido?.motivo_pagamento_pendente === "plano_estornado";
+  if (imagePreview.isPreview(pedido) && !regularizacaoPlano) return false;
   if (
     (
       !regularizacaoPlano &&
@@ -3165,7 +3180,7 @@ function previewLimiterEntryStillCounts(entry) {
 
   try {
     const pedido = readPedido(base);
-    return isPedidoSemPagamentoConfirmado(pedido);
+    return isPedidoSemPagamentoConfirmado(pedido) && !["erro", "cancelado", "falhou"].includes(readOrderStatus(base));
   } catch {
     return false;
   }
@@ -7767,6 +7782,9 @@ function auth(req, res, next) {
 
   try {
     req.user = jwt.verify(token, JWT_SECRET);
+    if (previewCheckout && req.user.visitor_session && readClientes()[req.user.whatsapp]?.visitor_order_owner) {
+      return res.status(401).json({ ok: false, error: "Entre na conta vinculada para continuar." });
+    }
     if (req.user.app_visitor_session === true && !isActiveAppVisitor(readClientes()[req.user.whatsapp])) {
       return res.status(401).json({ ok: false, error: "Sessão inválida" });
     }
@@ -9188,7 +9206,7 @@ app.get("/auth/google-config", (req, res) => {
   return res.json({
     ok: true,
     client_id: GOOGLE_CLIENT_ID,
-    gmail_image_bonus_limit: 2
+    gmail_image_bonus_limit: previewCheckout ? 0 : 2
   });
 });
 
@@ -9491,7 +9509,7 @@ app.post("/auth/google", authOpcional, async (req, res) => {
         !vincularPedidosVisitante(clientes, req.user?.whatsapp, chaveCliente)) {
       return visitorBrowserAlreadyClaimed(res);
     }
-    if (req.body?.visitor_checkout !== true && !c.visitor_bonus_customer_key && emailVerified &&
+    if (!previewCheckout && req.body?.visitor_checkout !== true && !c.visitor_bonus_customer_key && emailVerified &&
         /^[^@\s]+@gmail\.com$/i.test(emailGoogle) && !c.tester_bonus_customer_key) {
       try {
         const summary = testerBonusStore.getSummary(chaveCliente);
@@ -9561,7 +9579,7 @@ function visitorPermanentOwner(clientes, browserLogin) {
 
 function contaDePedidoVisitante(clientes, key) {
   const account = clientes[key];
-  return isProvisionalAccount(account) && (account.app_visitor_key ||
+  return isProvisionalAccount(account) && (account.app_visitor_key || account.preview_visitor_key === key ||
     (/^visitante_[0-9a-f]{40}$/.test(key || "") && account.visitor_bonus_customer_key === key))
     ? account : null;
 }
@@ -9577,7 +9595,8 @@ function pedidoDaCotaVisitante(pedido, source = pedido?.bonus_testador?.customer
 }
 
 function pedidoDaOrigemVisitante(clientes, pedido, source) {
-  return Boolean(pedido && (clientes[source]?.app_visitor_key || pedidoDaCotaVisitante(pedido, source)));
+  return Boolean(pedido && (clientes[source]?.app_visitor_key || pedidoDaCotaVisitante(pedido, source) ||
+    (imagePreview.isPreview(pedido) && pedido.whatsapp === source)));
 }
 
 function imagemVisitanteExigeConta(pedido, user, clientes, permitirVisitante = true) {
@@ -9591,8 +9610,9 @@ function imagemVisitanteExigeConta(pedido, user, clientes, permitirVisitante = t
 }
 
 function urlPreviaPedido(req, id, pedido) {
-  const url = `${req.protocol}://${req.get("host")}/pedidos/${id}/preview`;
-  if (!pedidoDaCotaVisitante(pedido)) return url;
+  const origin = imagePreview.isPreview(pedido) ? PUBLIC_API_BASE_URL : `${req.protocol}://${req.get("host")}`;
+  const url = `${origin}/pedidos/${encodeURIComponent(id)}/preview`;
+  if (!pedidoDaCotaVisitante(pedido) && !imagePreview.isPreview(pedido)) return url;
   const iat = Math.floor(Date.now() / 300000) * 300;
   const link = jwt.sign({ tipo: "visitor_preview", pedido: id, conta: req.user.whatsapp,
     visitante: req.user.visitor_session === true, iat }, JWT_SECRET, { expiresIn: "15m" });
@@ -9614,16 +9634,17 @@ function vincularPedidosVisitante(clientes, source, target) {
   const existingOwner = visitorPermanentOwner(clientes, source);
   if (existingOwner && existingOwner !== target) return false;
   if (guest.visitor_order_owner === target) return true;
-  if (!listPedidoBasesByWhatsapp(source).some(item => pedidoDaCotaVisitante(item.pedido, source))) return true;
+  if (!listPedidoBasesByWhatsapp(source).some(item => pedidoDaOrigemVisitante(clientes, item.pedido, source))) return true;
   guest.visitor_order_owner = target;
   anexarOrigemPedidosVisitante(account, source);
-  if (!testerBonusSummary(account, target).granted) account.visitor_bonus_customer_key = source;
+  if (!previewCheckout && !testerBonusSummary(account, target).granted) account.visitor_bonus_customer_key = source;
   writeClientes(clientes);
   return true;
 }
 
 app.post("/auth/visitor-art-bonus/status", (req, res) => {
   res.set("Cache-Control", "private, no-store");
+  if (previewCheckout) return res.json({ ok: true, available: false, preview_checkout: true });
   const browser = visitorBrowserIdentity(req);
   if (!browser) return res.status(400).json({ ok: false, error: "Não foi possível identificar o navegador." });
   try {
@@ -9662,7 +9683,8 @@ app.post("/auth/visitor-art-bonus", authOpcional, safeAsyncRoute(async (req, res
       error: "As artes de visitante ficam no acesso usado para resgatá-las." });
   }
   if (!appMode && owner && owner !== login) return visitorBrowserAlreadyClaimed(res);
-  const grant = !owner && login === browser.login ? await visitorImageBonusStore.grantVisitor(browser.login, ipHash) : null;
+  const grant = !previewCheckout && !owner && login === browser.login
+    ? await visitorImageBonusStore.grantVisitor(browser.login, ipHash) : null;
   if (!appMode && grant && !grant.granted) {
     if (grant.reason === "browser_claimed") return visitorBrowserAlreadyClaimed(res);
     return visitorArtLimitResponse(res, grant.reason);
@@ -9676,7 +9698,7 @@ app.post("/auth/visitor-art-bonus", authOpcional, safeAsyncRoute(async (req, res
   }
   if (cliente && (!isProvisionalAccount(cliente) || cliente.visitor_order_owner ||
       (cliente.app_visitor_key && cliente.app_visitor_key !== browser.appLogin) ||
-      (!appMode && cliente.visitor_bonus_customer_key !== login))) {
+      (!appMode && cliente.visitor_bonus_customer_key !== login && cliente.preview_visitor_key !== login))) {
     return res.status(403).json({ ok: false, error: "Entre na conta vinculada para acessar suas artes." });
   }
   if (!cliente) {
@@ -9687,7 +9709,8 @@ app.post("/auth/visitor-art-bonus", authOpcional, safeAsyncRoute(async (req, res
   }
   const bonusKey = grant?.granted ? browser.login : cliente.visitor_bonus_customer_key;
   if (!initialAccounts[login] || (bonusKey && cliente.visitor_bonus_customer_key !== bonusKey) ||
-      (appMode && !cliente.app_visitor_key)) {
+      (appMode && !cliente.app_visitor_key) || (previewCheckout && cliente.preview_visitor_key !== login)) {
+    if (previewCheckout) cliente.preview_visitor_key = login;
     if (bonusKey) cliente.visitor_bonus_customer_key = bonusKey;
     if (appMode) cliente.app_visitor_key = browser.appLogin;
     writeClientes(clientes);
@@ -9703,6 +9726,7 @@ app.post("/auth/visitor-art-bonus", authOpcional, safeAsyncRoute(async (req, res
 }));
 
 app.post("/auth/visitor-art-bonus/claim", auth, safeAsyncRoute(async (req, res) => {
+  if (previewCheckout) return res.json({ ok: true, tester_image_bonus: testerBonusSummary(null) });
   res.set("Cache-Control", "private, no-store");
   const browser = visitorBrowserIdentity(req);
   if (!browser) return res.status(400).json({ ok: false, error: "Não foi possível identificar o navegador." });
@@ -14144,7 +14168,7 @@ app.post("/webhook/mercadopago", async (req, res) => {
         });
       }
 
-      const valorBonusPedido = calcularBonusPrimeiraCompraSeguro(pedido, pagamento);
+      const valorBonusPedido = imagePreview.isPreview(pedido) ? 0 : calcularBonusPrimeiraCompraSeguro(pedido, pagamento);
 
       if (valorBonusPedido > 0) {
         const clientes = readClientes();
@@ -14677,6 +14701,7 @@ function criarPedidoHandlerAsync(categoria) {
     // Duelo é avulso. Não consumir o crédito de vídeo de preço maior, inclusive em clientes antigos.
     const artCheckout = !dueloOrder && req.body?.art_credit_checkout === "1" && TESTER_BONUS_ELIGIBLE_PRODUCTS.includes(categoria);
     const artKind = bonusOptions.isVideo ? "video" : "image";
+    const previewFirst = previewCheckout && !dueloOrder && !bonusOptions.isVideo;
     try {
       if (TESTER_BONUS_ELIGIBLE_PRODUCTS.includes(categoria) &&
           !bonusOptions.isVideo && !bonusOptions.hasPaidAddon && testerBonusSummary(c, whatsapp).granted) {
@@ -14739,13 +14764,13 @@ function criarPedidoHandlerAsync(categoria) {
       billingService.ensureCurrentBillingCycle(c, mesAtual);
     }
     const cobertoPeloBonusTestador = testerBonusReservation?.used === true;
-    if ((visitante || isActiveAppVisitor(c)) && !cobertoPeloBonusTestador && !appVisitorCheckout(req, c)) {
+    if (!previewFirst && (visitante || isActiveAppVisitor(c)) && !cobertoPeloBonusTestador && !appVisitorCheckout(req, c)) {
       limparUploadsTemporarios(req.files);
       return res.status(409).json({ ok: false, code: "VISITOR_LOGIN_REQUIRED",
         error: "Entre na sua conta para continuar com este pedido." });
     }
     // A tab opened before the offer changed may still display a free crest.
-    const previousCrestCheckout = categoria === "escudo3d" && !cobertoPeloBonusTestador &&
+    const previousCrestCheckout = !previewFirst && categoria === "escudo3d" && !cobertoPeloBonusTestador &&
       req.body?.image_price_version !== "gmail2" &&
       ["https://omascote.com.br", "https://www.omascote.com.br"].includes(req.get("Origin")) &&
       !pedidoSolicitaVideoComercial(req.body || {}) &&
@@ -14759,7 +14784,8 @@ function criarPedidoHandlerAsync(categoria) {
     if (!cobertoPeloBonusTestador && (pedidoSolicitaBrindeEscudo(req.body) || req.body?.image_bonus_required === "1")) {
       limparUploadsTemporarios(req.files);
       return res.status(409).json({ ok: false, code: "IMAGE_BONUS_UNAVAILABLE",
-        error: "Esta imagem não está coberta pelo bônus. Confira o saldo de artes e o preço antes de confirmar novamente. Nenhum valor foi cobrado." });
+        error: previewFirst ? "A oferta mudou. Atualize a página para ver a prévia antes de pagar. Nada foi cobrado." :
+          "Esta imagem não está coberta pelo bônus. Confira o saldo de artes e o preço antes de confirmar novamente. Nenhum valor foi cobrado." });
     }
 
     const modalidadeCriacao = req.fotoJogosBatchItem === true
@@ -14834,7 +14860,13 @@ function criarPedidoHandlerAsync(categoria) {
 
     const cupomAplicado = resultadoCupom.cupomAplicado === true;
     let custoEfetivoPedido = resultadoCupom.valorFinal;
-    const pedidoElegivelPlano = !cobertoPeloBonusTestador && pedidoElegivelPlanoSemanal(categoria, c, fields);
+    if (previewFirst && !(custoEfetivoPedido > 0)) {
+      limparUploadsTemporarios(req.files);
+      if (cupomLockAtivo) liberarLockCupomJogadorEscudo();
+      return res.status(409).json({ ok: false, error: "A imagem precisa de pagamento. Retire o cupom integral para ver a prévia." });
+    }
+    const planoElegivel = !cobertoPeloBonusTestador && pedidoElegivelPlanoSemanal(categoria, c, fields);
+    const pedidoElegivelPlano = !previewFirst && planoElegivel;
 
     if (!orderService.hasRequiredOrderFields(fields)) {
       if (cupomLockAtivo) liberarLockCupomJogadorEscudo();
@@ -15051,7 +15083,7 @@ function criarPedidoHandlerAsync(categoria) {
 
     const cobertoPeloPlano = planoReserva?.used === true;
     let artDebit = null;
-    if (artCheckout && custoEfetivoPedido > 0 && !cobertoPeloBonusTestador && !cobertoPeloPlano && !cupomAplicado) {
+    if (!previewFirst && artCheckout && custoEfetivoPedido > 0 && !cobertoPeloBonusTestador && !cobertoPeloPlano && !cupomAplicado) {
       try {
         artDebit = artCreditStore.charge({ owner: getWeeklyPlanCustomerKey(c), orderId: idPlanejado,
           requestId: dedupeMeta.clientRequestId || dedupeMeta.key, kind: artKind, payloadHash: dedupeMeta.payloadHash });
@@ -15080,15 +15112,21 @@ function criarPedidoHandlerAsync(categoria) {
       temSaldoDisponivel
     });
     const pagamentoAntecipadoObrigatorio =
-      decisaoPagamento.pagamento_antecipado_obrigatorio;
-    const temSaldoSuficiente = decisaoPagamento.tem_saldo_suficiente;
+      !previewFirst && decisaoPagamento.pagamento_antecipado_obrigatorio;
+    const temSaldoSuficiente = !previewFirst && decisaoPagamento.tem_saldo_suficiente;
     const demonstracaoAposPagamento = false;
 
     const previewLimiterIdentifiers = getPreviewLimiterIdentifiers(req, c, whatsapp);
+    if (previewFirst && isProvisionalAccount(c)) {
+      const ip = visitorClientIp(req, radarConfig) || getPreviewLimiterIp(req);
+      if (ip && ip !== "unknown") previewLimiterIdentifiers.push("rede:" +
+        crypto.createHmac("sha256", JWT_SECRET).update(ip).digest("hex"));
+    }
     const previewLimiterState = getPreviewLimiterState(previewLimiterIdentifiers);
 
     if (!cobertoPeloPlano && !pagamentoAntecipadoObrigatorio && !temSaldoSuficiente && previewLimiterState.total >= PREVIEW_LIMITER_MAX) {
       console.warn(`[PREVIEW_LIMIT] bloqueado identificador=${previewLimiterState.identificador} total=${previewLimiterState.total} motivo=3_previews_sem_pagamento`);
+      limparUploadsTemporarios(req.files);
 
       rejectOrderCreateDedupe(
         dedupeMeta.key,
@@ -15100,6 +15138,7 @@ function criarPedidoHandlerAsync(categoria) {
       return res.status(429).json({
         ok: false,
         erro: "limite_preview",
+        error: "Você já tem três prévias pendentes. Libere uma em Meus pedidos ou aguarde até seis horas.",
         mensagem: "Detectamos várias prévias geradas em sequência. Aguarde um pouco para criar novas artes."
       });
     }
@@ -15255,7 +15294,11 @@ function criarPedidoHandlerAsync(categoria) {
     draft.pedido.assistente_lote = pedidoAssistente;
     draft.pedido.batch_id = batchIdPedido;
     draft.pedido.ciclo_demonstracao_versao = "";
-    draft.pedido.regra_pagamento_versao = ART_PREPAYMENT_VERSION;
+    draft.pedido.regra_pagamento_versao = previewFirst ? imagePreview.VERSION : ART_PREPAYMENT_VERSION;
+    if (previewFirst) {
+      draft.pedido.aceita_credito_imagem = artCheckout && !cupomAplicado;
+      draft.pedido.aceita_plano_imagem = planoElegivel && !cupomAplicado;
+    }
     draft.pedido.pagamento_previo_obrigatorio = pagamentoAntecipadoObrigatorio;
     draft.pedido.demonstracao_apos_pagamento = demonstracaoAposPagamento;
     draft.pedido.suporte_personalizado_incluido = modalidadeCriacao !== MODALIDADE_CRIACAO_ECONOMICA;
@@ -15388,7 +15431,7 @@ function criarPedidoHandlerAsync(categoria) {
       draft.pedido.valor_pendente = custoEfetivoPedido;
       draft.pedido.payment_flow_version = MP_ORDERS_V2_VERSION;
       draft.pedido.payment_flow_created_at = new Date().toISOString();
-      draft.pedido.motivo_pagamento_pendente = pagamentoAntecipadoObrigatorio
+      draft.pedido.motivo_pagamento_pendente = previewFirst ? "liberar_imagem" : pagamentoAntecipadoObrigatorio
         ? "pix_obrigatorio_toda_arte"
         : "saldo_insuficiente";
       aplicarResumoCupomNoPedido(draft.pedido, resultadoCupom);
@@ -15440,7 +15483,7 @@ function criarPedidoHandlerAsync(categoria) {
       requer_pix_antes_criacao: pagamentoAntecipadoObrigatorio,
       demonstracao_apos_pagamento: false,
       ciclo_demonstracao_versao: "",
-      regra_pagamento_versao: ART_PREPAYMENT_VERSION,
+      regra_pagamento_versao: draft.pedido.regra_pagamento_versao,
       batch_id: draft.pedido.batch_id || "",
       assistente_lote: draft.pedido.assistente_lote === true,
       client_request_id: dedupeMeta.clientRequestId,
@@ -15667,6 +15710,9 @@ app.post("/cupons/preco", (req, res) => {
       });
     }
 
+    if (previewCheckout && !testerOptions.isVideo && resultadoCupom.cupomAplicado && resultadoCupom.valorFinal <= 0) {
+      return res.status(409).json({ ok: false, error: "Cupom integral indisponível para imagens." });
+    }
     return res.json({
       ok: true,
       produto: categoria,
@@ -15960,11 +16006,14 @@ app.get("/meus-pedidos", auth, (req, res) => {
   }
   itens.sort((a, b) => new Date(b.criado_em) - new Date(a.criado_em));
 
+  const account = clientes[whatsapp];
+  const credits = artCreditStore.balance(getWeeklyPlanCustomerKey(account));
   const pedidos = itens.map((item) => {
     const resultadoFinalPath = path.join(item.base, "resultado_final.png");
     const resultadoVideoPath = path.join(item.base, "resultado_video.mp4");
     const status = readOrderStatus(item.base, item.pedido.status || "novo");
-    const imagemPronta = fs.existsSync(resultadoFinalPath);
+    const previewOrder = imagePreview.isPreview(item.pedido);
+    const imagemPronta = previewOrder ? status === "pronto" && imagePreview.ready(item.base) : fs.existsSync(resultadoFinalPath);
     const cadastroPendente = imagemVisitanteExigeConta(item.pedido, req.user, clientes);
     const videoVisivel = pedidoPodeAcessarVideo(req, item.pedido);
     const videoPronto = videoVisivel && fs.existsSync(resultadoVideoPath);
@@ -15990,6 +16039,11 @@ app.get("/meus-pedidos", auth, (req, res) => {
       descricao_instagram: item.pedido.descricao_instagram || "",
       aprovado_cliente: aprovadoCliente,
       pagamento_pendente: pagamentoPendente,
+      ...(previewOrder && pagamentoPendente ? {
+        pode_usar_credito: !item.pedido.mp_order_id && item.pedido.aceita_credito_imagem && credits.image > 0,
+        pode_usar_saldo: !item.pedido.mp_order_id && billingService.hasEnoughBalance(account, item.pedido.valor_pendente),
+        pode_usar_plano: !item.pedido.mp_order_id && item.pedido.aceita_plano_imagem && account.plano_semanal_participante === true
+      } : {}),
       modalidade_criacao: normalizarModalidadeCriacao(item.pedido.modalidade_criacao),
       suporte_personalizado_incluido: normalizarModalidadeCriacao(item.pedido.modalidade_criacao) !== MODALIDADE_CRIACAO_ECONOMICA,
       valor_pendente: Number(item.pedido.valor_pendente || 0),
@@ -16008,7 +16062,7 @@ app.get("/meus-pedidos", auth, (req, res) => {
       pode_baixar: imagemPronta && aprovadoCliente && !pagamentoPendente && !cadastroPendente,
       pode_pedir_ajuste:
         normalizarModalidadeCriacao(item.pedido.modalidade_criacao) !== MODALIDADE_CRIACAO_ECONOMICA &&
-        imagemPronta &&
+        imagemPronta && !pagamentoPendente &&
         !aprovadoCliente &&
         !ajusteUsado &&
         status === "pronto",
@@ -16022,7 +16076,7 @@ app.get("/meus-pedidos", auth, (req, res) => {
   return res.json({ ok: true, pedidos });
 });
 
-app.post("/pedidos/:id/pagar-com-saldo", auth, (req, res) => {
+app.post("/pedidos/:id/pagar-com-saldo", auth, safeAsyncRoute((req, res) => withMpOrdersV2Lock(async () => {
   const whatsapp = req.user.whatsapp;
   const base = getPedidoBase(whatsapp, req.params.id);
 
@@ -16041,6 +16095,11 @@ app.post("/pedidos/:id/pagar-com-saldo", auth, (req, res) => {
     });
   }
 
+  const unlock = imagePreview.isPreview(pedido);
+  if (unlock && (!imagePreview.ready(base) || readOrderStatus(base) !== "pronto" || pedido.mp_order_id)) {
+    return res.status(409).json({ ok: false, error: pedido.mp_order_id ?
+      "Este pedido já tem um Pix. Confira o pagamento em Meus pedidos." : "Aguarde a prévia da imagem." });
+  }
   if (pedido.regra_pagamento_versao === ART_PREPAYMENT_VERSION) {
     return res.status(409).json({
       ok: false,
@@ -16065,6 +16124,55 @@ app.post("/pedidos/:id/pagar-com-saldo", auth, (req, res) => {
   const mesAtual = nowYYYYMM();
   billingService.ensureCurrentBillingCycle(c, mesAtual);
 
+  if (unlock) {
+    const method = req.body?.metodo || "saldo";
+    const id = req.params.id;
+    const owner = getWeeklyPlanCustomerKey(c);
+    const requestId = "liberar_imagem_" + id;
+    if (pedido.resgate_em_andamento && pedido.resgate_em_andamento !== method) {
+      return res.status(409).json({ ok: false, error: "Conclua o desbloqueio já iniciado." });
+    }
+    if (method === "credito" || method === "plano") {
+      if (!owner || c.ativo !== true || !(method === "credito" ? pedido.aceita_credito_imagem : pedido.aceita_plano_imagem)) {
+        return res.status(409).json({ ok: false, error: "Essa forma de pagamento não está disponível." });
+      }
+      pedido.resgate_em_andamento = method;
+      writePedidoAtomic(base, pedido);
+      const cancel = () => {
+        delete pedido.resgate_em_andamento;
+        writePedidoAtomic(base, pedido);
+        return res.status(409).json({ ok: false, error: "Crédito indisponível. Confira o saldo ou use Pix." });
+      };
+      if (method === "credito") {
+        const debit = artCreditStore.charge({ owner, orderId: id, requestId, kind: "image",
+          payloadHash: pedido.idempotency_payload_hash || id });
+        if (!debit || debit.orderId !== id) return cancel();
+        const now = new Date().toISOString();
+        Object.assign(pedido, { pagamento_metodo: "creditos_artes", pagamento_pendente: false,
+          valor_pendente: 0, credito_arte: { owner, tipo: "image" }, pagamento_confirmado_em: now,
+          pagamento_info: { tipo: "creditos_artes", status: "approved", valor_pago: 0, confirmado_em: now } });
+      } else {
+        let reservation;
+        try {
+          reservation = await weeklyPlansService.reserve({ customerKey: owner, orderId: id, clientRequestId: requestId,
+            payloadHash: pedido.idempotency_payload_hash || id, productId: pedido.categoria });
+        } catch (error) {
+          if (!error.retryable) return cancel();
+          return weeklyPlanErrorResponse(res, error);
+        }
+        if (!reservation?.used || String(reservation.orderId) !== id) return cancel();
+        Object.assign(pedido, buildWeeklyPlanCoveredOrderPatch({
+          orderId: id, whatsapp, reservation, coveredValue: valorPendente, valueWithSupport: pedido.valor_com_suporte,
+          modalidade: pedido.modalidade_criacao, assistantBatch: pedido.assistente_lote, batchId: pedido.batch_id
+        }));
+      }
+      delete pedido.resgate_em_andamento;
+      writePedidoAtomic(base, pedido);
+      return res.json({ ok: true, pagamento_pendente: false });
+    }
+    if (method !== "saldo") return res.status(400).json({ ok: false, error: "Forma de pagamento inválida." });
+  }
+
   if (!billingService.hasEnoughBalance(c, valorPendente)) {
     clientes[whatsapp] = c;
     writeClientes(clientes);
@@ -16074,7 +16182,8 @@ app.post("/pedidos/:id/pagar-com-saldo", auth, (req, res) => {
     });
   }
 
-  const pagamentoRequestId = pedido.client_request_id || `pagamento_pendente_${req.params.id}`;
+  const pagamentoRequestId = unlock ? "liberar_saldo_" + req.params.id :
+    pedido.client_request_id || `pagamento_pendente_${req.params.id}`;
   const saldoChargeInfo = aplicarCobrancaPedidoComLedger({
     cliente: c,
     whatsapp,
@@ -16117,7 +16226,7 @@ app.post("/pedidos/:id/pagar-com-saldo", auth, (req, res) => {
 
   clientes[whatsapp] = c;
   writeClientes(clientes);
-  fs.writeFileSync(pedidoPath, JSON.stringify(pedido, null, 2), "utf8");
+  writePedidoAtomic(base, pedido);
   liberarPedidoAposPagamento(base, pedido);
 
   return res.json({
@@ -16126,7 +16235,7 @@ app.post("/pedidos/:id/pagar-com-saldo", auth, (req, res) => {
     modalidade_criacao: normalizarModalidadeCriacao(pedido.modalidade_criacao),
     valor_final: Number(pedido.valor_final || valorPendente)
   });
-});
+})));
 
 app.post("/pedidos/gerar-pix-lote", auth, async (req, res) => {
   try {
@@ -16142,6 +16251,9 @@ app.post("/pedidos/gerar-pix-lote", auth, async (req, res) => {
         String(item.pedido?.batch_id || "") === batchId &&
         item.pedido?.pagamento_pendente === true
       );
+    if (itens.some(item => imagePreview.isPreview(item.pedido))) {
+      return res.status(409).json({ ok: false, error: "Confira e libere cada imagem em Meus pedidos." });
+    }
     if (!itens.length) {
       return res.status(404).json({ ok: false, error: "Nenhum item pendente encontrado para este lote." });
     }
@@ -16217,7 +16329,7 @@ app.post("/pedidos/:id/gerar-pix", auth, async (req, res) => {
     });
 
     return res.json({
-      ok: true,
+      ok: true, previa_imagem: imagePreview.isPreview(pedido),
       pix_copia_cola: resultado.pix.pix_copia_cola,
       qr_code_base64: resultado.pix.qr_code_base64,
       ticket_url: resultado.pix.ticket_url,
@@ -16336,6 +16448,9 @@ app.post("/pedidos/:id/solicitar-ajuste", auth, (req, res) => {
 
   const pedidoPath = path.join(base, "pedido.json");
   const pedido = safeReadJson(pedidoPath) || {};
+  if (imagePreview.isPreview(pedido) && pedido.pagamento_pendente) {
+    return res.status(403).json({ ok: false, error: "Libere a imagem antes de solicitar um ajuste." });
+  }
   if (playerCrest.owns(pedido) && readOrderStatus(base) !== "pronto") {
     return res.status(409).json({ ok: false, error: "Aguarde a entrega da imagem para solicitar um ajuste." });
   }
@@ -16861,7 +16976,8 @@ app.get("/pedidos/:id/info", auth, (req, res) => {
 
   const status = readOrderStatus(base, "novo");
 
-  const imagem_pronta = fs.existsSync(resultadoFinalPath);
+  const imagem_pronta = imagePreview.isPreview(pedido)
+    ? status === "pronto" && imagePreview.ready(base) : fs.existsSync(resultadoFinalPath);
   const cadastroPendente = imagemVisitanteExigeConta(pedido, req.user);
   const videoVisivel = pedidoPodeAcessarVideo(req, pedido);
   const video_pronto = videoVisivel && fs.existsSync(resultadoVideoPath);
@@ -16901,7 +17017,7 @@ app.get("/pedidos/:id/info", auth, (req, res) => {
     pode_baixar: imagem_pronta && pedido.aprovado_cliente === true && pedido.pagamento_pendente !== true && !cadastroPendente,
     pode_pedir_ajuste:
       normalizarModalidadeCriacao(pedido.modalidade_criacao) !== MODALIDADE_CRIACAO_ECONOMICA &&
-      imagem_pronta &&
+      imagem_pronta && !pedido.pagamento_pendente &&
       pedido.aprovado_cliente !== true &&
       pedido.ajuste_automatico_usado !== true &&
       status === "pronto"
@@ -16932,7 +17048,14 @@ app.get("/pedidos/:id/preview", (req, res) => {
     return null;
   }
 
-  const base = procurarPedidoPorId();
+  let link;
+  if (req.query.chave) {
+    try { link = jwt.verify(req.query.chave, JWT_SECRET); } catch {}
+    if (link?.tipo !== "visitor_preview" || link.pedido !== pedidoId || typeof link.conta !== "string") {
+      return res.status(403).json({ ok: false, error: "Reabra a prévia em Meus pedidos." });
+    }
+  }
+  const base = link ? getPedidoBase(link.conta, pedidoId) : procurarPedidoPorId();
 
   if (!base) {
     return res.status(404).json({ ok: false, error: "Pedido não encontrado" });
@@ -16940,11 +17063,11 @@ app.get("/pedidos/:id/preview", (req, res) => {
 
   const previewProtegidaPath = path.join(base, "preview_ia4tube.jpg");
   const pedido = readPedido(base);
-  if (pedidoDaCotaVisitante(pedido)) {
-    let link;
-    try { link = jwt.verify(req.query.chave, JWT_SECRET); } catch {}
+  if (pedidoDaCotaVisitante(pedido) || imagePreview.isPreview(pedido)) {
     if (link?.tipo !== "visitor_preview" || link.pedido !== pedidoId ||
         typeof link.conta !== "string" || getPedidoBase(link.conta, pedidoId) !== base ||
+        (imagePreview.isPreview(pedido) && (readClientes()[link.conta]?.visitor_order_owner ||
+          readOrderStatus(base) !== "pronto" || !imagePreview.ready(base))) ||
         imagemVisitanteExigeConta(pedido, {whatsapp:link.conta, visitor_session:link.visitante === true})) {
       return res.status(403).json({ ok: false, error: "Entre na sua conta para ver esta imagem." });
     }
@@ -17012,6 +17135,9 @@ app.post("/pedidos/:id/status", auth, (req, res) => {
     return res.status(404).json({ ok: false, error: "Pedido não encontrado" });
   }
 
+  if (imagePreview.isPreview(readPedido(base)) && !isBotAdmin(req)) {
+    return res.status(403).json({ ok: false, error: "A produção atualiza o status desta prévia." });
+  }
   if (playerCrest.owns(readPedido(base))) return res.status(409).json({ ok: false, error: "Pedido processado pela API." });
   const { status } = req.body || {};
 
@@ -17093,10 +17219,22 @@ app.post(
     }
 
     try {
+      // Build from the original, never trust a client-side overlay or a legacy worker's JPEG.
+      const protectedImage = imagePreview.isPreview(pedidoAtual);
+      if (protectedImage) {
+        const jpeg = await imagePreview.protectedJpeg(resultadoFile.path);
+        const latest = readPedido(base);
+        if (latest?.resultado_enviado_em && !fs.existsSync(path.join(base, "ajuste_pendente.txt")) && imagePreview.ready(base)) {
+          limparUploadsRequest(req);
+          return res.json({ ok: true, arquivo: "resultado_final.png", preview: "preview_ia4tube.jpg" });
+        }
+        if (previewFile) fs.unlinkSync(previewFile.path);
+        fs.writeFileSync(previewDest, jpeg);
+      }
       if (fs.existsSync(dest)) fs.unlinkSync(dest);
       fs.renameSync(resultadoFile.path, dest);
 
-      if (previewFile) {
+      if (previewFile && !protectedImage) {
         if (fs.existsSync(previewDest)) fs.unlinkSync(previewDest);
         fs.renameSync(previewFile.path, previewDest);
       }
@@ -17141,10 +17279,11 @@ app.post(
       return res.json({
         ok: true,
         arquivo: "resultado_final.png",
-        preview: previewFile ? "preview_ia4tube.jpg" : "",
+        preview: (protectedImage || previewFile) ? "preview_ia4tube.jpg" : "",
         video: videoFile ? "resultado_video.mp4" : ""
       });
     } catch (e) {
+      limparUploadsRequest(req);
       return res.status(500).json({
         ok: false,
         error: "Falha ao salvar resultado"

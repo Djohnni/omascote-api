@@ -16,6 +16,8 @@ if (!resolvedTemp.startsWith(resolvedOsTemp + path.sep)) {
   throw new Error("Diretorio temporario fora da area segura.");
 }
 
+// Legacy campaign and prepayment contracts for rollback. New orders are covered in test-image-preview.js.
+process.env.IMAGE_PREVIEW_CHECKOUT = "false";
 process.env.JWT_SECRET = TEST_JWT_SECRET;
 process.env.MP_ACCESS_TOKEN = "TEST-MP-TOKEN";
 process.env.MP_WEBHOOK_SECRET = TEST_MP_WEBHOOK_SECRET;

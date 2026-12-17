@@ -4,6 +4,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const sharp = require("sharp");
+const { protectedJpeg } = require("../image-preview");
 const catalog = require("../catalog/catalog");
 
 const model = "gpt-image-2.5-sunburst";
@@ -92,12 +93,7 @@ async function makeOutputs(bytes) {
   const input = sharp(bytes, { limitInputPixels: 8000000 });
   const { width, height } = await input.metadata();
   if (!width || !height || height <= width) throw new Error("formato_de_resultado_invalido");
-  const w = Math.min(520, width);
-  const h = Math.round(height * w / width);
-  const marks = [0.20, 0.52, 0.84].map(r =>
-    '<text x="50%" y="' + Math.round(h * r) + '" text-anchor="middle" fill="white" stroke="#222" stroke-width="1" font-family="sans-serif" font-weight="bold" font-size="36">PRÉVIA IA4TUBE</text>').join("");
-  const watermark = Buffer.from('<svg width="' + w + '" height="' + h + '" xmlns="http://www.w3.org/2000/svg"><g opacity=".60">' + marks + '</g></svg>');
-  const preview = await input.clone().resize(w, h).composite([{ input: watermark }]).jpeg({ quality: 72 }).toBuffer();
+  const preview = await protectedJpeg(bytes);
   return { preview, result: await input.png().toBuffer() };
 }
 

@@ -16,6 +16,8 @@ const tinyPng = Buffer.from(
   "base64"
 );
 
+// Legacy campaign and prepayment contracts for rollback. New orders are covered in test-image-preview.js.
+process.env.IMAGE_PREVIEW_CHECKOUT = "false";
 process.env.OMASCOTE_DATA_DIR = dataDir;
 process.env.JWT_SECRET = JWT_SECRET;
 process.env.BOT_ADMIN_WHATSAPP = botWhatsapp;

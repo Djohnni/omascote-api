@@ -10,6 +10,8 @@ const jwt = require("jsonwebtoken");
 const { injectRequest } = require("./test-support/inject-request");
 
 const data = fs.mkdtempSync(path.join(os.tmpdir(), "omascote-paid-art-test-"));
+// Legacy campaign and prepayment contracts for rollback. New orders are covered in test-image-preview.js.
+process.env.IMAGE_PREVIEW_CHECKOUT = "false";
 Object.assign(process.env, {
   OMASCOTE_DATA_DIR: data, NODE_ENV: "test", JWT_SECRET: "local-paid-art-credits-fixture",
   MP_ACCESS_TOKEN: "fake-mercado-pago-token", MP_WEBHOOK_SECRET: "art-pix-local-webhook-secret",

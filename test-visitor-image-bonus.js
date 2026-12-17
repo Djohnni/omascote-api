@@ -11,6 +11,8 @@ const { injectRequest } = require("./test-support/inject-request");
 const { createTesterBonusStore } = require("./src/tester-bonus/tester-bonus.store");
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omascote-visitor-test-"));
+// Legacy campaign and prepayment contracts for rollback. New orders are covered in test-image-preview.js.
+process.env.IMAGE_PREVIEW_CHECKOUT = "false";
 process.env.OMASCOTE_DATA_DIR = dir;
 process.env.NODE_ENV = "test";
 process.env.JWT_SECRET = "local-visitor-integration-test-only";
