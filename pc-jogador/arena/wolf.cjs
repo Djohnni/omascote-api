@@ -63,8 +63,8 @@ async function wolf(im,live){
    const power=beat(t,.15,.87,1.59,2.47,4.96,6.98);
    const settle=1-s(4.68,5.36,t),zoom=s(5.96,9.91,t);
    const my=557-895*(1-s(2.24,4.62,t))+9*sin((t-4.35)*1.55)*settle;
-   const y=970-409*climb+(-20*bell(t-4.85,.45)+10*sin((t-4.35)*1.55)*climb)*settle;
-   const x=(live?360:373)-(live?0:13)*climb;
+   const y=561+((live?.start?.[1]??970)-561)*(1-climb)+(-20*bell(t-4.85,.45)+10*sin((t-4.35)*1.55)*climb)*settle;
+   const x=360+((live?.start?.[0]??(live?360:373))-360)*(1-climb);
    const scale=1-.111*climb+(.028*bell(t-3.8,.54)+.01*climb*sin(t*2.42))*settle;
    // Hold the landed crest before a slow camera push. Keep the full silhouette in frame.
    g.translate(360,561);g.scale(1+zoom*.43,1+zoom*.43);g.translate(-360,-561);
@@ -111,8 +111,9 @@ async function wolf(im,live){
       glow(g,u,v,2,91,'#f8bc51',energy*bell(q-.38,.26)*.95);
     }
    });
+   if(!live?.start || t>2.17){
    g.save();g.translate(x,y);g.scale(scale,scale);
-   if(live){g.shadowColor="#010925";g.shadowBlur=28}show(g,badge,-248,-275);g.shadowBlur=0;
+   if(live){g.shadowColor="#010925";g.shadowBlur=28}show(g,badge,-248,-275,live?.start?trans:1);g.shadowBlur=0;
    for(const st of [.07,2.45,4.67,6.53,8.76])gleam(g,badge,-248,-275,496,550,(t-st)/1.38,.51);
    plus(g,()=>{
     const b=.34+.37*sin(t*2.75)**2+.2*power;
@@ -122,6 +123,7 @@ async function wolf(im,live){
     glow(g,-42,-107,16,10,'#ffb22a',.41+.52*power);
    });
    g.restore();
+   }
    if(t>2.39){
     const a=s(2.39,2.77,t);
     fogbank(g,near,t,1207+72*sin(t),658,459,a*.61,1.22);

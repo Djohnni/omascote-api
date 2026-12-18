@@ -66,6 +66,10 @@ def medal(im):
 
 def render(folder,kind):
     shapes=[]
+    locations=[]
+    if kind!='E':
+        from locate import locate, grayscale
+        art=grayscale(Image.open(folder/'arte.png').resize((720,1280),Image.Resampling.LANCZOS))
     for index in range(2 if kind.startswith('P') else 1):
         ref=Image.open(folder/f'escudo{index+1}.png').convert('RGBA')
         badge=None
@@ -75,6 +79,8 @@ def render(folder,kind):
             badge=trim(ref.copy(),False)
         if badge is None:badge=medal(ref)
         badge.thumbnail((960,1050),Image.Resampling.LANCZOS)
+        if kind!='E':
+            locations.append(locate(art,badge,kind,index))
         polys=contours(np.asarray(badge.getchannel('A')))
         if not polys:raise ValueError('empty')
         pts=cv2.convexHull(np.vstack(polys)) if len(polys)>1 else polys[0]
@@ -82,6 +88,8 @@ def render(folder,kind):
         if len(approx)<3:approx=cv2.convexHull(pts)
         shapes.append([[float(x)/badge.width,float(y)/badge.height] for x,y in approx[:,0,:]])
         badge.save(folder/f'layer{index}.png')
+    if locations:
+        (folder/'placements.json').write_text(json.dumps(locations),encoding='utf8')
     (folder/'shape.json').write_text(json.dumps(shapes),encoding='utf8')
 
 if __name__=='__main__':
