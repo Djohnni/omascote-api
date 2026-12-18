@@ -51,10 +51,13 @@ async function layeredOrder(t, generate, initial) {
       if (logo) {
         assert.equal(form.get("model"), crest.model);
         assert.equal(form.get("image[]").name, "escudo.png");
+        assert.equal(form.get("quality"), "low");
+        assert.equal(form.get("size"), "1024x1024");
         assert.equal(form.get("output_format"), "png");
         assert.equal(form.get("n"), "1");
       } else {
         assert.equal(form.get("model"), renderer.model);
+        assert.equal(form.get("quality"), "medium");
         assert.equal(form.get("image[]").name, "mascote.jpeg");
       }
       const part = logo ? "escudo" : "jogador";

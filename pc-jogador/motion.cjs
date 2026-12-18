@@ -1,6 +1,7 @@
 "use strict";
 const {createCanvas:layer}=require("@napi-rs/canvas");
 const {titleLines}=require("./intro.cjs");
+const {stadiumSmoke,chargeName}=require("./effects.cjs");
 const W=720,H=1280;
 const clamp=(x,l=0,r=1)=>Math.max(l,Math.min(r,x));
 const smooth=(a,b,t)=>{const p=clamp((t-a)/(b-a));return p*p*(3-2*p)};
@@ -49,8 +50,8 @@ function typography(title,position,colors,mask){
    for(let x=0;x<W;x+=4)if(mask[(y*W+x)*4]>190)count++;
    if(count>6){bottom=y;break;}
  }
- const base=clamp(bottom-16,874,position?931:971);
- const factor=two ? .805 : .872;
+ const base=clamp(bottom-2,874,position?960:971);
+ const factor=two ? .762 : .872;
  const topOffset=two?1:32;
  for(const [strip,y] of lines){
    p.drawImage(strip,(W-864*factor)/2,topOffset+(y-lines[0][1])*factor,864*factor,strip.height*factor);
@@ -73,11 +74,13 @@ function typography(title,position,colors,mask){
  p.fillStyle=grad(p,44,0,W-44,0,[[0,colors.main+"00"],[.44,colors.light],[.52,"#ffffff"],[1,colors.main+"00"]]);
  p.fillRect(44,rail,W-88,2);p.fillRect(44,yTop-8,W-88,1);
  const label=String(position||'').trim().toLocaleUpperCase("pt-BR");
+ let positionWidth=0;
  if(label){
    p.font="bold 29px Arial";p.fillStyle="#ffffff";p.textAlign="center";
-   p.fillText(label,W/2,Math.min(260,rail+32),566);
+   positionWidth=Math.min(566,p.measureText(label).width);
+   p.fillText(label,W/2,Math.min(260,rail+47),566);
  }
- return {plate,base,hi,lo,yTop,rail};
+ return {plate,base,hi,lo,yTop,rail,positionWidth};
 }
 function prepareLayers(image,matte,emblem,title,position){
  const bg=layer(W,H),b=bg.getContext("2d");
@@ -94,7 +97,7 @@ function prepareLayers(image,matte,emblem,title,position){
  s.fillStyle=grad(s,0,text.base-124,0,H,[[0,'#03060c00'],[.36,'#020611a8'],[.67,'#03050ab6'],[1,'#02050a40']]);
  s.fillRect(0,0,W,H);
  s.drawImage(text.plate,0,text.base);
- return {bg,front,layout,text,shade};
+ return {bg,front,layout,text,shade,smoke:stadiumSmoke(mask.data,text.base,layout,emblem.colors)};
 }
 function solid(emblem,displayWidth){
   const scale=1.16, F=1670*scale, size=displayWidth*scale, half=Math.min(12,displayWidth*.045)*scale;
@@ -225,62 +228,6 @@ function solid(emblem,displayWidth){
   };
 }
 
-function energy(g,t,top,under,flare) {
- const bolt=(pts,phase,opacity,seed,power=1)=>{
-    if(opacity<.015)return;
-    g.save();g.globalCompositeOperation="lighter";
-    const path=new (require('@napi-rs/canvas').Path2D)();
-    const wave=j=>Math.sin(j*76.375+Math.floor(t*22)*14.3+seed)*Math.cos(31.9*j+seed);
-    let total=0;
-    for(let i=1;i<pts.length;i++)total+=Math.hypot(pts[i][0]-pts[i-1][0],pts[i][1]-pts[i-1][1]);
-    let length=0,key=0,pen=false,bx,by;
-    for(let i=1;i<pts.length;i++){
-      const [x0,y0]=pts[i-1],vx=pts[i][0]-x0,vy=pts[i][1]-y0,l=Math.hypot(vx,vy),count=Math.ceil(l/3);
-      for(let j=0;j<=count;j++){
-        const u=j/count,dist=length+u*l,lead=phase*(total+150)-dist;
-        if(lead<0||lead>150)continue;
-        const offset=wave(++key)*3.8+wave(key*.35)*2;
-        bx=x0+u*vx+offset*vy/l;by=y0+u*vy-offset*vx/l;
-        if(!pen){path.moveTo(bx,by);pen=true;}else path.lineTo(bx,by);
-        if(key%20===4){path.lineTo(bx+wave(key+76)*10,by+wave(key+29)*15);path.lineTo(bx+wave(key+7)*14,by+wave(key+6)*18);path.moveTo(bx,by);}
-      }
-      length+=l;
-    }
-    if(pen){
-      g.lineCap="round";g.lineJoin="round";
-      for(const [width,color,amp] of [[26,'#038bfe',.09],[13,'#008aff',.20],[6,'#19b2ff',.47],[2.2,'#bbf6ff',.9],[1.05,'#ffffff',1]]){
-        g.globalAlpha=clamp(opacity*amp*power);
-        g.lineWidth=width;g.strokeStyle=color;g.stroke(path);
-      }
-      atmosphere(g,bx,by,69,47,'#169fff',opacity*.50);
-      atmosphere(g,bx,by,22,19,'#b9ecff',opacity*.94);
-    }
-    g.restore();
- };
- const phase=t%4.0;
- for(const [start,stop,path,seed] of [[1.54,2.46,top,7],[2.26,3.56,under,11],[3.55,3.96,top.slice(0,6),15]]){
-   const f=(phase-start)/(stop-start);
-   if(f<=0||f>=1)continue;
-   bolt(path,f,smooth(0,.08,f)*(1-smooth(.88,1,f)),seed);
- }
- for(const [when,x,y] of [[2.42,...under[0]],[2.99,...under[Math.floor(under.length*.54)]],[3.34,...under[under.length-1]]]){
-   const dt=phase-when;
-   if(dt<0||dt>.54)continue;
-   g.save();g.globalCompositeOperation="lighter";
-   flare(g,x,y,.74*bump(dt,.046,.062),94);
-   for(let n=0;n<23;n++){
-     const dir=n*4.908,vel=44+235*Math.sin(n*57.97+when)**2,life=.21+.28*Math.cos(n*4)**2;
-     const age=dt-.061*Math.sin(4*n)**2;
-     if(age<0||age>life)continue;
-     const vx=vel*Math.cos(dir),vy=vel*Math.sin(dir)*.7;
-     const sx=x+vx*age,sy=y+vy*age+186*age*age;
-     g.globalAlpha=.96*(1-age/life)**1.4;g.strokeStyle=n%4===0?'#fff':'#ffce87';g.lineWidth=n%3===0?1.9:1;
-     g.beginPath();g.moveTo(sx,sy);g.lineTo(sx-.033*vx,sy-.033*(vy+372*age));g.stroke();
-   }
-   g.restore();
- }
-}
-
 function atmosphere(g,x,y,rx,ry,color,a){
  g.save();g.translate(x,y);g.scale(rx,ry);g.globalAlpha=a;
  const z=g.createRadialGradient(0,0,0,0,0,1);z.addColorStop(0,color);z.addColorStop(.45,color+"65");z.addColorStop(1,color+"00");
@@ -288,8 +235,9 @@ function atmosphere(g,x,y,rx,ry,color,a){
 }
 
 function motion({image,matte,emblem,title,position,gfx,beam,fog,sparks,glow,flare,ember}) {
- const {bg,front,layout,text,shade}=prepareLayers(image,matte,emblem,title,position);
- const {base,hi,lo,yTop,rail,plate:letters}=text;
+ const {bg,front,layout,text,shade,smoke}=prepareLayers(image,matte,emblem,title,position);
+ const {base,yTop,rail,plate:letters}=text;
+ const energy=chargeName(text,flare);
  const {cx,cy,bw,bh}=layout;
  const badge=solid(emblem.image,bw);
  const gleam=layer(W,264),gl=gleam.getContext('2d');
@@ -333,16 +281,10 @@ function motion({image,matte,emblem,title,position,gfx,beam,fog,sparks,glow,flar
      glow(g,fog,441+116*(i%3)+91*Math.sin(i*2+t*.49),796-k*182,232,102,.33*Math.sin(k*Math.PI)**2);
    }
    g.restore();
-   g.save();g.globalCompositeOperation='screen';
-   const smoke=smooth(1.9,3.1,t)*(1-smooth(4,6.3,t));
-   for(let i=0;i<7;i++){
-     const k=(i*.247+t*.077)%1;
-     glow(g,fog,328+i*61+26*Math.sin(t+i*3),570-k*509,164,149,smoke*.48*(Math.sin(k*Math.PI)**.6));
-   }
-   g.restore();
    g.drawImage(front,0,0);
+   smoke(g,t);
    g.drawImage(shade,0,0);
-   g.save();g.translate(0,base);energy(g,t,hi,lo,flare);g.restore();
+   energy(g,t);
    g.save();g.globalCompositeOperation='lighter';
    for(const p of sparks){
      const ph=(p.progress+t*(.067+.047*p.z))%1;

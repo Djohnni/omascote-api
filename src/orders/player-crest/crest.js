@@ -47,7 +47,7 @@ async function prepare(bytes, orderId) {
   const form = new FormData();
   form.clipOrder = orderId;
   for (const [field, value] of Object.entries({ model, prompt, n: "1", background: "transparent",
-    output_format: "png", quality: "medium", size: "1024x1024" })) form.set(field, value);
+    output_format: "png", quality: "low", size: "1024x1024" })) form.set(field, value);
   form.append("image[]", new Blob([source], { type: "image/png" }), "escudo.png");
   return { key, form };
 }
