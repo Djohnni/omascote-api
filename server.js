@@ -156,6 +156,7 @@ const DATA_DIR = process.env.OMASCOTE_DATA_DIR
     : path.join(__dirname, "dados");
 
 const PEDIDOS_DIR = path.join(DATA_DIR, "pedidos");
+const arenaClip = require("./src/orders/catalog/arena");
 const playerClip = require("./src/orders/player-crest/clip");
 const clipQueue = playerClip.create({dir:path.join(DATA_DIR,"fila_clipes_jogador"),
   read:readPedido, write:writePedidoAtomic, status:readOrderStatus, setStatus:orderStorage.writeStatus});
@@ -1112,6 +1113,7 @@ const futebolOmni = require("./src/orders/futebol-omni/quote");
 const duelo = require("./src/orders/duelo");
 
 function videoDurationSeconds(pedido) {
+  if (arenaClip.owns(pedido)) return 10;
   const model = pedido?.video_generation?.model;
   if (model === "duelo") return duelo.info.duration_seconds;
   return model === "omni" ? 10 : 8;
@@ -8958,7 +8960,7 @@ app.use(createHealthRouter({
       webhookProcessingEnabled: WEEKLY_PLAN_WEBHOOK_PROCESSING_ENABLED,
       purchasesEnabled: WEEKLY_PLAN_PURCHASES_ENABLED
     });
-    return { ...readiness, details: { ...readiness.details, image_queue_concurrency: playerCrestQueue.configuredConcurrency() } };
+    return { ...readiness, details: { ...readiness.details, image_queue_concurrency: playerCrestQueue.configuredConcurrency(), arena_clips: clipQueue.arenaOnline() && imageCatalog.ready() && fs.existsSync(imageCatalog.activationFile(DATA_DIR)) && fs.existsSync(playerCrest.activationFile(DATA_DIR)) } };
   }
 }));
 app.use(radarObservability.metricsRouter({
@@ -14713,6 +14715,16 @@ function criarPedidoHandlerAsync(categoria) {
     const artKind = bonusOptions.isVideo ? "video" : "image";
     const previewFirst = previewCheckout && !dueloOrder && !bonusOptions.isVideo;
     const clipOrder = previewFirst && categoria === "jogador_escudo";
+    const arenaOrder = previewFirst && !tournamentCommission && arenaClip.supports(categoria) &&
+      req.body.arena_clip === "10";
+    if (arenaOrder && (cloudExecutor !== imageCatalog.executor || !clipQueue.arenaOnline())) {
+      limparUploadsTemporarios(req.files);
+      return res.status(503).json({ok:false,error:"O vídeo de 10 segundos está temporariamente indisponível. Tente novamente em alguns minutos. Nada foi cobrado."});
+    }
+    if (arenaOrder && (!files.escudo1?.[0] || (categoria === "proximo_jogo" && !files.escudo2?.[0]))) {
+      limparUploadsTemporarios(req.files);
+      return res.status(400).json({ok:false,error:categoria === "proximo_jogo" ? "Envie os dois escudos da partida." : "Envie o escudo do time."});
+    }
     if (clipOrder && (!clipQueue.online() || cloudExecutor !== playerCrest.executor)) {
       limparUploadsTemporarios(req.files);
       return res.status(503).json({ok:false,error:"O vídeo Jogador + Escudo está temporariamente indisponível. Tente novamente em alguns minutos. Nada foi cobrado."});
@@ -15184,6 +15196,7 @@ function criarPedidoHandlerAsync(categoria) {
     const initialOrderPatch = {
       ...(cloudExecutor ? { image_executor: cloudExecutor } : {}),
       ...(clipOrder ? { entrega: playerClip.version } : {}),
+      ...(arenaOrder ? { entrega:arenaClip.version, arena_track:require("node:crypto").randomInt(6) } : {}),
       ...(planoOrderPatch || {}),
       ...(cobertoPeloBonusTestador ? buildTesterBonusCoveredOrderPatch({
         customerKey: testerCustomerKey, reservation: testerBonusReservation, value: custoPedido
@@ -16049,7 +16062,7 @@ app.get("/meus-pedidos", auth, (req, res) => {
         ? urlPreviaPedido(req, item.id, item.pedido)
         : null,
       imagem_pronta: imagemPronta,
-      ...(playerClip.isClip(item.pedido) ? {somente_video:true} : {}),
+      ...(playerClip.isClip(item.pedido) ? {somente_video:true,video_duration_seconds:videoDurationSeconds(item.pedido)} : {}),
       video_pronto: videoPronto,
       video_generation: videoVisivel
         ? item.pedido.video_generation || null
@@ -17008,7 +17021,7 @@ app.get("/pedidos/:id/info", auth, (req, res) => {
     status,
     categoria: pedido.categoria || "",
     imagem_pronta,
-    ...(playerClip.isClip(pedido) ? {somente_video:true} : {}),
+    ...(playerClip.isClip(pedido) ? {somente_video:true,video_duration_seconds:videoDurationSeconds(pedido)} : {}),
     video_pronto,
     video_generation: videoVisivel
       ? pedido.video_generation || null

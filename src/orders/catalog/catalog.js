@@ -81,7 +81,7 @@ async function prepare(base, order, scratch) {
   const plan = await desktop("prepare", base, {order});
   const form = new FormData();
   for (const [key,value] of Object.entries({model:plan.model, size:plan.size, quality:plan.quality,
-    prompt:plan.prompt, n:"1", output_format:"jpeg"})) form.set(key,value);
+    prompt:require("./arena").prompt(order,plan.prompt), n:"1", output_format:"jpeg"})) form.set(key,value);
   for (const name of plan.refs) {
     const [field, index] = inputIdentity(name);
     const filename = path.join(base,name);

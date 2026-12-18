@@ -312,3 +312,87 @@ test("Jogador + Escudo only releases a paid video after a protected preview, not
   assert.equal(calls,1);
   if(!fixture)assert.equal(crestCalls,1);
 });
+test("Catálogo 10 s: prévia protegida, fila independente e MP4 só depois do Pix",async t=>{
+  const catalog=require('./src/orders/catalog/catalog');
+  const cloud=require('./src/orders/player-crest/queue');
+  const renderer=require('./src/orders/player-crest/image');
+  const {__imageQueue}=require('./server');
+  const fixture=process.env.ARENA_E2E;
+  const old={...process.env}, ready=catalog.ready, prepare=catalog.prepare, generate=renderer.generate;
+  t.after(()=>{
+    Object.assign(catalog,{ready,prepare});renderer.generate=generate;
+    process.env.PLAYER_CREST_CLOUD_ENABLED=old.PLAYER_CREST_CLOUD_ENABLED;
+    delete process.env.PLAYER_CREST_OPENAI_API_KEY;
+  });
+  process.env.PLAYER_CREST_CLOUD_ENABLED='true';
+  process.env.PLAYER_CREST_OPENAI_API_KEY='offline-key';
+  fs.writeFileSync(cloud.activationFile(dir),'verified');
+  fs.writeFileSync(catalog.activationFile(dir),'verified');
+  let calls=0;
+  catalog.ready=()=>true;
+  catalog.prepare=async()=>new FormData();
+  renderer.generate=async()=>{calls++;return fixture?fs.readFileSync(path.join(fixture,'arte.png')):original};
+  const token=await guest();
+  const create=()=>submit(token,'preview_arena_10s_test','image',{schema_version:'2',product_id:'escudo3d',arena_clip:'10'});
+  const pathNext='/bot/clipes/arena/proximo', capability={renderer:"arena_10_v1"};
+  assert.equal((await create()).status,503);
+  assert.equal((await post(token,pathNext,capability)).status,403);
+  assert.equal((await post(bot,pathNext,capability)).status,200);
+  const response=await create();
+  assert.equal(response.status,200,response.text);
+  const url='/pedidos/'+response.json.pedido_id;
+  await __imageQueue.tick();
+  assert.equal(calls,1);
+  assert.equal((await post(bot,'/bot/clipes/proximo',{renderer:'player_crest_clip_v2'})).json.job,null);
+  const history=async()=>(await get(token,'/meus-pedidos')).json.pedidos[0];
+  assert.equal((await history()).imagem_pronta,false);
+  assert.equal((await post(token,url+'/gerar-pix')).status,409);
+  let video,preview;
+  if(fixture){
+    await require('node:util').promisify(require('node:child_process').execFile)(process.execPath,['pc-jogador/arena/worker.cjs'],{
+      env:{...process.env,CLIP_TEST_URL:'http://127.0.0.1:'+local.address().port,CLIP_TEST_BOT:bot,CLIP_TEST_HOME:fixture,CLIP_ONCE:'1',CLIP_COPY_TEST:'1'},timeout:140000,windowsHide:true});
+    video=fs.readFileSync(path.join(fixture,'clip.mp4'));
+    preview=fs.readFileSync(path.join(fixture,'previa.mp4'));
+  }else{
+    const {job}=(await post(bot,pathNext,capability)).json;
+    assert.equal(job.arena,'E');assert(job.track>=0&&job.track<6);
+    const prefix='/bot/clipes/'+job.key,headers={'X-Clip-Lease':job.lease};
+    const mp4=n=>Buffer.concat([Buffer.from('\0\0\0 ftypisommoovmdat'),Buffer.alloc(n,n%251)]);
+    video=mp4(8192);preview=mp4(5000);
+    const cover=await sharp(original).resize(720,1280).jpeg().toBuffer();
+    const done=(jpg=cover)=>request(bot,'POST',prefix+'/pronto',{headers,multipart:{fields:{},files:[
+      ...[['final',video],['previa',preview]].map(([field,data])=>({field,filename:field+'.mp4',contentType:'video/mp4',data})),
+      {field:'capa',filename:'cover.jpg',contentType:'image/jpeg',data:jpg}]}});
+    assert.equal((await done(original)).status,422);
+    const result=await done();assert.equal(result.status,200,result.text);
+    assert.equal((await done()).status,409);
+  }
+  assert.equal((await history()).video_duration_seconds,10);
+  const order=await history();
+  assert.equal(order.video_pronto,true);
+  assert.equal(order.pagamento_pendente,true);
+  const link=new URL(order.imagem_url);
+  const poster=(await get(null,link.pathname+link.search)).body;
+  const thumb=await sharp(poster).metadata();
+  assert(thumb.width<=480 && thumb.format==='jpeg');
+  assert((await sharp(poster).stats()).channels[0].min<60);
+  assert((await get(null,link.pathname+link.search+'&clipe=1')).body.equals(preview));
+  assert.equal((await get(null,link.pathname+'?clipe=1')).status,403);
+  const ticket=(formato)=>post(token,url+'/download-ticket',{formato,transporte:'https'});
+  assert.equal((await ticket('video')).status,403);
+  const pix=await post(token,url+'/gerar-pix');
+  assert.equal(pix.status,200,pix.text);
+  const paid=gateway.get(pix.json.order_id);
+  paid.status='processed';paid.total_paid_amount=paid.total_amount;
+  Object.assign(paid.transactions.payments[0],{status:'processed',status_detail:'accredited',paid_amount:paid.total_amount});
+  await __mpOrdersV2Test.processarOrderV2(paid.id,{source:'test'});
+  assert.equal((await post(token,url+'/aprovar')).status,200);
+  for(const f of ['zip','resultado']) assert.equal((await ticket(f)).status,403);
+  assert.equal((await get(token,url+'/download-resultado?visualizacao=1')).status,403);
+  assert.equal((await get(token,url+'/zip')).status,403);
+  const approved=await ticket('video');
+  assert.equal(approved.status,200,approved.text);
+  assert((await get(null,approved.json.download_path)).body.equals(video));
+  assert.equal(calls,1);
+  assert.equal(approved.json.video_duration_seconds,10);
+});

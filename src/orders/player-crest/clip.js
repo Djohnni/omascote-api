@@ -7,10 +7,11 @@ const multer = require("multer");
 const sharp = require("sharp");
 const crest = require("./crest");
 
+const arena = require("../catalog/arena");
 const version = "player_crest_clip_v2";
 const legacyVersion = "player_crest_clip_v1";
 const layered = p => p?.categoria === "jogador_escudo" && p.entrega === version;
-const isClip = p => layered(p) || (p?.categoria === "jogador_escudo" && p.entrega === legacyVersion);
+const isClip = p => arena.owns(p) || layered(p) || (p?.categoria === "jogador_escudo" && p.entrega === legacyVersion);
 const video = "resultado_video.mp4", sample = "previa_video.mp4";
 const revision = p => p?.ajuste_solicitado_em || "original";
 const delivered = p => isClip(p) && p.clip_revision === revision(p);
@@ -28,7 +29,8 @@ function info(p) {
 function create({dir, read, write, status, setStatus}) {
   const file = key => path.join(dir, key + ".json");
   const leases = new Map(), waiters = new Set();
-  let lastSeen = 0;
+  let lastSeen = 0, lastArena = 0;
+  const arenaOnline = () => Date.now() - lastArena < 120000;
   const online = () => Date.now() - lastSeen < 120000;
   function save(key, job) {
     const tmp = file(key) + "." + randomUUID() + ".tmp";
@@ -62,19 +64,20 @@ function create({dir, read, write, status, setStatus}) {
     }
     return {job,p};
   }
-  function claim(canLayer){
+  function claim(canLayer,canArena){
     if (!fs.existsSync(dir)) return;
     const jobs = fs.readdirSync(dir).filter(f=>f.endsWith(".json")).map(f=>f.slice(0,-5))
       .filter(key=>(leases.get(key)?.until||0)<Date.now())
       .sort((a,b)=>fs.statSync(file(a)).birthtimeMs-fs.statSync(file(b)).birthtimeMs);
     for(const key of jobs){
       const current = get(key);
-      if (!current || current.job.retryAt > Date.now() || (layered(current.p) && !canLayer)) continue;
+      if (!current || arena.owns(current.p)!==canArena || current.job.retryAt > Date.now() || (layered(current.p) && !canLayer)) continue;
       const lease = randomUUID();
-      leases.set(key,{lease,until:Date.now()+120000});
+      leases.set(key,{lease,until:Date.now()+(canArena?330000:120000)});
       const position=String(current.p.fields?.player_position || current.p.fields?.players?.[0]?.posicao || "")
         .replace(/[\p{N}\p{C}#]+/gu," ").trim().slice(0,50);
       return {key,lease,orderId:path.basename(current.job.base),name:info(current.p),
+        ...(canArena ? arena.job(current.p) : {}),
         ...(layered(current.p) ? {layered:true,position} : {}),queued_ms:Date.now()-current.job.since};
     }
   }
@@ -90,10 +93,13 @@ function create({dir, read, write, status, setStatus}) {
       if(!lease || lease.until<Date.now() || lease.lease!==req.get("X-Clip-Lease") || !get(key)) return res.sendStatus(409);
       next();
     }
-    app.post(claimPath+"/proximo",auth,admin,wrap(async(req,res)=>{
+    app.post([claimPath+"/proximo",claimPath+"/arena/proximo"],auth,admin,wrap(async(req,res)=>{
+      const canArena=req.path.endsWith("/arena/proximo");
+      if(canArena && req.body?.renderer!==arena.version)return res.sendStatus(400);
+      if(canArena)lastArena=Date.now();
       const canLayer=req.body?.renderer===version;
       if(canLayer)lastSeen=Date.now();
-      let job=claim(canLayer);
+      let job=claim(canLayer,canArena);
       if(!job && req.body?.wait===true && waiters.size<4) {
         await new Promise(resolve=>{
           const done=()=>{clearTimeout(timer); waiters.delete(done);res.off("close",done);resolve();};
@@ -101,21 +107,22 @@ function create({dir, read, write, status, setStatus}) {
           waiters.add(done);res.once("close",done);
         });
         if(res.destroyed) return;
-        job=claim(canLayer);
+        job=claim(canLayer,canArena);
       }
-      res.json({ok:true,job:job||null});
+      res.json({ok:true,job:job||null,...(canArena?{renderer:arena.version}: {})});
     }));
     app.get(claimPath+"/:key/:asset",auth,admin,leased,wrap(async(req,res)=>{
       const {job,p}=get(req.params.key);
       if(req.params.asset==="arte") return res.type("png").sendFile(path.join(job.base,"resultado_final.png"));
-      if(req.params.asset!=="escudo")return res.sendStatus(404);
+      const second=arena.owns(p) && p.categoria==="proximo_jogo" && req.params.asset==="escudo2";
+      if(req.params.asset!=="escudo" && !second)return res.sendStatus(404);
       if(layered(p) && p.clip_crest_key) {
         // The same immutable PNG is served across all leases for this revision.
         return res.type("png").sendFile(crest.assetPath(job.base,p.clip_crest_key));
       }
       // Orders that were already waiting for the PC at deployment have no prepared layer.
       // Decode client files in the existing bounded image decoder, never in a command shell.
-      const bytes=await sharp(path.join(job.base,"escudo1.png"),{limitInputPixels:60000000})
+      const bytes=await sharp(path.join(job.base,second?"escudo2.png":"escudo1.png"),{limitInputPixels:60000000})
         .rotate().resize(640,640,{fit:"inside",withoutEnlargement:true}).png().toBuffer();
       return res.type("png").send(bytes);
     }));
@@ -141,7 +148,7 @@ function create({dir, read, write, status, setStatus}) {
         b.includes(Buffer.from("moov")) && b.includes(Buffer.from("mdat"));
       if(!mp4(final)|| !mp4(preview) || preview.length>=final.length || preview.length>1200000) return res.sendStatus(422);
       const files=[[video,final],[sample,preview]];
-      if(layered(p)){
+      if(layered(p) || arena.owns(p)){
         const cover=req.files?.capa?.[0]?.buffer;
         if(!cover || cover.length>850000)return res.sendStatus(422);
         const meta=await sharp(cover,{limitInputPixels:1200000}).metadata().catch(()=>null);
@@ -161,12 +168,12 @@ function create({dir, read, write, status, setStatus}) {
       write(job.base,patch);
       setStatus(job.base,"pronto");
       remove(key);
-      console.log("[clipe_jogador]",JSON.stringify({id:path.basename(job.base),stage_ms:Date.now()-job.since,
+      console.log(arena.owns(p)?"[clipe_arena]":"[clipe_jogador]",JSON.stringify({id:path.basename(job.base),stage_ms:Date.now()-job.since,
         total_ms:Date.now()-Date.parse(p.criado_em),video:final.length,preview:preview.length}));
       res.json({ok:true});
     }));
   }
-  return {mount,enqueue,online};
+  return {mount,enqueue,online,arenaOnline};
 }
 
 module.exports={version,layered,isClip,delivered,ready,create,sample};
