@@ -1113,7 +1113,7 @@ const futebolOmni = require("./src/orders/futebol-omni/quote");
 const duelo = require("./src/orders/duelo");
 
 function videoDurationSeconds(pedido) {
-  if (arenaClip.owns(pedido)) return 10;
+  if (arenaClip.owns(pedido) || (playerClip.layered(pedido) && pedido.clip_seconds === 10)) return 10;
   const model = pedido?.video_generation?.model;
   if (model === "duelo") return duelo.info.duration_seconds;
   return model === "omni" ? 10 : 8;

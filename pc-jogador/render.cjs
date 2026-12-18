@@ -4,7 +4,7 @@ const {prepareEmblem}=require('./emblem.cjs');
 const {intro}=require('./intro.cjs');
 let colors,paintIntro;
 const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:child_process'), {once}=require('node:events');
-let poster;const W=720,H=1280,seconds=8, audioHz=44100;const started=performance.now();
+let poster;const W=720,H=1280,seconds=process.argv[7]?10:8, audioHz=44100;const started=performance.now();
 const input=process.argv[2], output=process.argv[3];
 const outCanvas=createCanvas(W,H),gfx=outCanvas.getContext("2d");
 const w=864,h=1536, duration=6, tau=Math.PI*2;
@@ -379,22 +379,27 @@ async function main(){
    draw=require("./motion.cjs").motion({image,matte,emblem,title,position,gfx,beam,fog,sparks,glow,flare,ember});
  }else paintIntro=intro(emblem,title||"EM DESTAQUE",{glow,fog,glitter,flare,beam});
  const ff=program=>program+(process.platform==="win32"?".exe":"");
- fs.writeFileSync(af,audio());fs.writeFileSync(logo,protectedOverlay());
+ // Stable for re-renders of the same art, varied between new orders.
+ const track=maskFile?require('node:crypto').createHash('sha256').update(fs.readFileSync(input)).digest().readUInt32BE(0)%6:null;
+ const music=maskFile?['-i',path.join(__dirname,'arena',track+'.m4a')]:['-f','s16le','-ar','44100','-ac','2','-i',af];
+ const encodeAudio=maskFile?['-c:a','copy']:['-af','volume=-6.7dB','-c:a','aac','-b:a','112k'];
+ if(!maskFile)fs.writeFileSync(af,audio());
+ fs.writeFileSync(logo,protectedOverlay());
  const codec=process.env.PLAYER_CLIP_CPU==="1" ?
   ['-c:v','libx264','-threads','3','-preset','veryfast','-crf','22'] :
   ['-c:v','h264_nvenc','-preset','p4','-tune','hq','-rc','vbr','-b:v','1650k','-rc-lookahead','12','-multipass','qres'];
  const args=['-hide_banner','-loglevel','error','-y','-f','rawvideo','-pix_fmt','rgba','-s','720x1280','-r','24','-i','pipe:0',
-  '-f','s16le','-ar','44100','-ac','2','-i',af,'-i',logo,'-filter_complex_threads','2','-filter_complex',
+  ...music,'-i',logo,'-filter_complex_threads','2','-filter_complex',
   '[0:v]scale=in_range=full:out_range=tv:out_color_matrix=bt709,format=yuv420p,split=2[full][copy];[copy]fps=12,scale=324:576[small];[small][2:v]overlay=0:0:eof_action=repeat,format=yuv420p[marked]',
   '-map','[full]','-map','1:a',...codec,'-maxrate','2350k','-bufsize','2650k','-profile:v','high','-g','48','-bf','2',
-  '-colorspace','bt709','-color_primaries','bt709','-color_trc','bt709','-af','volume=-6.7dB','-c:a','aac','-b:a','112k','-movflags','+faststart',output,
+  '-colorspace','bt709','-color_primaries','bt709','-color_trc','bt709',...encodeAudio,'-movflags','+faststart',output,
   '-map','[marked]','-an','-c:v','libx264','-threads','2','-preset','veryfast','-crf','27','-maxrate','405k','-bufsize','560k','-movflags','+faststart',previewFile];
  const encoder=spawn(ff("ffmpeg"),args,{stdio:['pipe','ignore','inherit'],windowsHide:true,timeout:75000});
  const closed=once(encoder,"close");
  encoder.stdin.on("error",()=>{});
  try{
  for(let i=0;i<seconds*24;i++){
-   draw(i/24);
+   draw(maskFile?i/30:i/24);
    if(i===0 && coverFile)fs.writeFileSync(coverFile,outCanvas.toBuffer("image/jpeg",88));
    if(!encoder.stdin.write(Buffer.from(outCanvas.data())))await once(encoder.stdin,"drain");
  }
@@ -405,9 +410,9 @@ async function main(){
    const report=JSON.parse(require("node:child_process").execFileSync(ff("ffprobe"),['-v','error','-show_streams','-of','json',file],{windowsHide:true,timeout:8000}));
    const v=report.streams.find(s=>s.codec_type==="video"), full=file===output;
    if(v?.codec_name!=="h264" || v.width!==(full?720:324) || v.height!==(full?1280:576) ||
-      Math.abs(Number(v.duration)-8)>.12 || Number(v.nb_frames)!==(full?192:96) ||
+      Math.abs(Number(v.duration)-seconds)>.12 || Number(v.nb_frames)!==seconds*(full?24:12) ||
       report.streams.some(s=>s.codec_name==="aac")!==full) throw Error('validation');
  }
- console.log(JSON.stringify({ms:Math.round(performance.now()-started),final:fs.statSync(output).size,preview:fs.statSync(previewFile).size}));
+ console.log(JSON.stringify({track,ms:Math.round(performance.now()-started),final:fs.statSync(output).size,preview:fs.statSync(previewFile).size}));
 }
 main().catch(()=>{console.error("player_clip_failed");process.exitCode=1});

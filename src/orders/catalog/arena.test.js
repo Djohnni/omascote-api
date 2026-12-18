@@ -30,3 +30,14 @@ test("orders with no arena delivery retain their prompt and fulfillment",()=>{
     assert(!clip.isClip(p));
   }
 });
+test("duração do vídeo entregue pelo PC vem do cabeçalho, inclusive na troca de 8 para 10 s",()=>{
+  for(const version of [0,1])for(const seconds of [8,10]){
+    const movie=Buffer.alloc(160);
+    movie.write("mvhd",40);movie[44]=version;
+    const scale=version?64:56;
+    movie.writeUInt32BE(1000,scale);
+    movie.writeUInt32BE(seconds*1000,scale+(version?8:4));
+    assert.equal(clip.movieSeconds(movie),seconds);
+  }
+  assert.equal(clip.movieSeconds(Buffer.alloc(128)),0);
+});

@@ -15,6 +15,17 @@ const isClip = p => arena.owns(p) || layered(p) || (p?.categoria === "jogador_es
 const video = "resultado_video.mp4", sample = "previa_video.mp4";
 const revision = p => p?.ajuste_solicitado_em || "original";
 const delivered = p => isClip(p) && p.clip_revision === revision(p);
+// Read the movie header produced by the PC. Existing 8 s orders retain their original filenames.
+function movieSeconds(bytes) {
+  const offset=bytes.indexOf("mvhd",4,"ascii");
+  if(offset<8 || offset+36>bytes.length)return 0;
+  const v=bytes[offset+4];
+  if(v!==0 && v!==1)return 0;
+  const start=offset+(v?24:16);
+  const scale=bytes.readUInt32BE(start);
+  const length=v?Number(bytes.readBigUInt64BE(start+4)):bytes.readUInt32BE(start+4);
+  return scale?Math.round(length/scale):0;
+}
 function ready(base, p) {
   return delivered(p) && [video, sample].every(name =>
     fs.statSync(path.join(base, name), {throwIfNoEntry:false})?.size > 0);
@@ -163,7 +174,7 @@ function create({dir, read, write, status, setStatus}) {
         fs.renameSync(dest+".tmp",dest);
       }
       const at=new Date().toISOString();
-      const patch={...p,status:"pronto",clip_revision:job.rev,resultado_enviado_em:at,
+      const patch={...p,...(layered(p)?{clip_seconds:movieSeconds(final)===10?10:8}:{}),status:"pronto",clip_revision:job.rev,resultado_enviado_em:at,
         aprovado_cliente:false,baixado_cliente:false};
       write(job.base,patch);
       setStatus(job.base,"pronto");
@@ -176,4 +187,4 @@ function create({dir, read, write, status, setStatus}) {
   return {mount,enqueue,online,arenaOnline};
 }
 
-module.exports={version,layered,isClip,delivered,ready,create,sample};
+module.exports={version,layered,isClip,delivered,ready,create,sample,movieSeconds};
