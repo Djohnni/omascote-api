@@ -8,9 +8,120 @@ const sharp = require("sharp");
 const storage = require("./src/orders/order.storage");
 const { executor, createQueue } = require("./src/orders/player-crest/queue");
 const renderer = require("./src/orders/player-crest/image");
+const crest = require("./src/orders/player-crest/crest");
+const clip = require("./src/orders/player-crest/clip");
 
 const player = { categoria: "jogador_escudo", image_executor: executor,
   fields: { sport: "Futebol", player_name: "D'Ávila" }, assets: { team_crest: { files: ["escudo.png"] } } };
+
+const png = shape => sharp(Buffer.from('<svg width="96" height="96">' + shape + '</svg>')).png().toBuffer();
+const shield = () => png('<path d="M7 8H89V46Q88 78 48 91Q8 78 7 46Z" fill="white"/>');
+
+test("recusa foto opaca, placa com margem transparente e PNG vazio", async () => {
+  for (const bad of [await png('<rect width="96" height="96"/>'),
+    await png('<rect x="8" y="8" width="80" height="80"/>'), await png('')]) {
+    await assert.rejects(crest.forVideo(bad), /escudo_sem_transparencia/);
+  }
+  const ready = await crest.prepare(await shield(), "recorte");
+  assert(!ready.form);
+  const result = await crest.forVideo(ready.source);
+  assert(await crest.usable(result));
+  const d = await sharp(result).raw().toBuffer();
+  assert.equal(d[3], 0);
+  assert.deepEqual([...d.subarray((50 * 100 + 50) * 4, (50 * 100 + 51) * 4)], [255,255,255,255]);
+});
+
+async function layeredOrder(t, generate, initial) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clip-crest-"));
+  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  const base = path.join(root, "test"), dir = path.join(root, "queue");
+  const order = { ...player, entrega: clip.version };
+  fs.mkdirSync(base);
+  storage.writeOrder(base, order);
+  storage.writeStatus(base, "novo");
+  const photo = await sharp({ create: { width: 300, height: 540, channels: 3, background: "#539" } }).jpeg().toBuffer();
+  fs.writeFileSync(path.join(base, "mascote.png"), photo);
+  fs.writeFileSync(path.join(base, "escudo1.png"), initial || await png('<rect width="96" height="96" fill="red"/>'));
+  const jobs = [], failures = [], calls = { escudo: 0, jogador: 0 };
+  const options = { ...storage, dir, authorize: () => ({ ok:true }),
+    enqueueClip: (_, p) => jobs.push(p), onFailure: (_, p, reason) => failures.push(reason),
+    renderer: { ...renderer, generate: async form => {
+      const logo = form.get("background") === "transparent";
+      assert.equal(form.getAll("image[]").length, 1);
+      if (logo) {
+        assert.equal(form.get("model"), crest.model);
+        assert.equal(form.get("image[]").name, "escudo.png");
+        assert.equal(form.get("output_format"), "png");
+        assert.equal(form.get("n"), "1");
+      } else {
+        assert.equal(form.get("model"), renderer.model);
+        assert.equal(form.get("image[]").name, "mascote.jpeg");
+      }
+      const part = logo ? "escudo" : "jogador";
+      return generate(part, ++calls[part], photo);
+    } } };
+  const q = createQueue(options);
+  q.enqueue(base, order);
+  return { q, options, calls, base, jobs, failures, dir };
+}
+
+for (const rejected of ["escudo", "jogador"]) {
+  test("429 no " + rejected + " repete só a parte rejeitada após reiniciar", async t => {
+    const { q, options, calls, base, jobs, failures } = await layeredOrder(t, (part, n, photo) => {
+      if (part === rejected && n === 1) throw Object.assign(new Error("openai_http_429"),
+        { rateLimited: true, retryAfterMs: 60000 });
+      return part === "escudo" ? shield() : photo;
+    });
+    const now = Date.now();
+    const clock = t.mock.method(Date, "now", () => now);
+    await q.tick();
+    assert.equal(jobs.length, 0);
+    clock.mock.mockImplementation(() => now + 61000);
+    await createQueue(options).tick();
+    assert.deepEqual(failures, []);
+    assert.equal(jobs.length, 1);
+    assert.equal(calls.escudo, rejected === "escudo" ? 2 : 1);
+    assert.equal(calls.jogador, rejected === "jogador" ? 2 : 1);
+    const file = crest.assetPath(base, jobs[0].clip_crest_key);
+    assert(await crest.usable(fs.readFileSync(file)));
+    const edited = { ...jobs[0], ajuste_solicitado_em: "outra_luz" };
+    storage.writeOrder(base, edited);
+    storage.writeStatus(base, "ajuste_pendente");
+    const next = createQueue(options);
+    next.enqueue(base, edited);
+    await next.tick();
+    assert.equal(jobs.length, 2);
+    assert.equal(jobs[0].clip_crest_key, jobs[1].clip_crest_key);
+    assert.equal(calls.escudo, rejected === "escudo" ? 2 : 1);
+  });
+}
+
+test("escudo pronto dispensa a segunda edição paga e não sobrescreve o anexo", async t => {
+  const source = await shield();
+  const { q, jobs, base, calls } = await layeredOrder(t, (_, n, photo) => photo, source);
+  await q.tick();
+  assert.equal(jobs.length, 1);
+  assert.deepEqual(calls, { escudo: 0, jogador: 1 });
+  assert(fs.readFileSync(path.join(base, "escudo1.png")).equals(source));
+});
+
+test("resposta sem recorte nunca é enviada ao PC como placa", async t => {
+  const { q, jobs, failures } = await layeredOrder(t, (_, n, photo) => photo);
+  await q.tick();
+  assert.equal(jobs.length, 0);
+  assert.deepEqual(failures, ["escudo_sem_transparencia"]);
+});
+
+test("interrupção durante a edição do escudo não repete cobrança", async t => {
+  const { q, jobs, dir, calls, failures } = await layeredOrder(t, () => assert.fail());
+  const file = path.join(dir, fs.readdirSync(dir)[0]);
+  const job = JSON.parse(fs.readFileSync(file, "utf8"));
+  fs.writeFileSync(file, JSON.stringify({ ...job, crestPhase: "submitted" }));
+  await q.tick();
+  assert.deepEqual(calls, { escudo: 0, jogador: 0 });
+  assert.equal(jobs.length, 0);
+  assert.deepEqual(failures, ["openai_resposta_interrompida"]);
+});
 
 test("arquivo original e mapa das duas referências", async () => {
   const folder = path.join(__dirname, "src/orders/player-crest");

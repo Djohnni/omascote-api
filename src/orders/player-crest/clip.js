@@ -5,6 +5,7 @@ const path = require("node:path");
 const { randomUUID, createHash } = require("node:crypto");
 const multer = require("multer");
 const sharp = require("sharp");
+const crest = require("./crest");
 
 const version = "player_crest_clip_v2";
 const legacyVersion = "player_crest_clip_v1";
@@ -105,9 +106,14 @@ function create({dir, read, write, status, setStatus}) {
       res.json({ok:true,job:job||null});
     }));
     app.get(claimPath+"/:key/:asset",auth,admin,leased,wrap(async(req,res)=>{
-      const {job}=get(req.params.key);
+      const {job,p}=get(req.params.key);
       if(req.params.asset==="arte") return res.type("png").sendFile(path.join(job.base,"resultado_final.png"));
       if(req.params.asset!=="escudo")return res.sendStatus(404);
+      if(layered(p) && p.clip_crest_key) {
+        // The same immutable PNG is served across all leases for this revision.
+        return res.type("png").sendFile(crest.assetPath(job.base,p.clip_crest_key));
+      }
+      // Orders that were already waiting for the PC at deployment have no prepared layer.
       // Decode client files in the existing bounded image decoder, never in a command shell.
       const bytes=await sharp(path.join(job.base,"escudo1.png"),{limitInputPixels:60000000})
         .rotate().resize(640,640,{fit:"inside",withoutEnlargement:true}).png().toBuffer();

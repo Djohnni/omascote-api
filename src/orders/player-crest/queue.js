@@ -3,6 +3,7 @@ const path = require("node:path");
 const os = require("node:os");
 const { createHash, randomUUID } = require("node:crypto");
 const image = require("./image");
+const crest = require("./crest");
 const catalog = require("../catalog/catalog");
 
 const clip = require("./clip");
@@ -30,7 +31,7 @@ function createQueue({ dir, readOrder, writeOrder, readStatus, writeStatus, auth
   const cooldownFile = path.join(dir, ".retry-after");
   let pausedUntil = 0, wakeTimer, pollTimer, drain, resolveDrain, stopping = false;
   // Bound local Python/Sharp memory independently of the 25 remote requests.
-  let localCount = 0;
+  let localCount = 0, extraRequests = 0;
   const localWaiters = [];
   async function local(work) {
     if (localCount < 2) localCount++;
@@ -74,6 +75,30 @@ function createQueue({ dir, readOrder, writeOrder, readStatus, writeStatus, auth
       job.phase = phase;
       replace(file, JSON.stringify(job));
     }
+    // The photo and the crest are separately billed. Persist each submission before
+    // calling OpenAI and keep each completed output across retries of its sibling.
+    async function submit(form, destination, phase) {
+      if (fs.existsSync(destination)) return false;
+      if (job[phase] === "submitted") throw new Error("openai_resposta_interrompida");
+      if (stopping || pausedUntil > Date.now()) return true;
+      job[phase] = "submitted";
+      replace(file, JSON.stringify(job));
+      try {
+        const bytes = await renderer.generate(form);
+        const result = phase === "crestPhase" ? await local(() => crest.forVideo(bytes)) : bytes;
+        replace(destination, result);
+        return false;
+      } catch (error) {
+        if (!error.rateLimited) throw error;
+        job.rateLimits = (job.rateLimits || 0) + 1;
+        const fallback = Math.min(60000, 1000 * 2 ** Math.min(job.rateLimits - 1, 6));
+        pausedUntil = Math.max(pausedUntil, Date.now() + Math.max(1, error.retryAfterMs || fallback));
+        replace(cooldownFile, String(pausedUntil));
+        job[phase] = "queued"; // Only an explicit provider rejection is safe to resubmit.
+        replace(file, JSON.stringify(job));
+        return true;
+      }
+    }
     let order = readOrder(base);
     if (!owns(order) || revision(order) !== rev) return finish();
     if (order.image_delivered_revision === rev) {
@@ -97,8 +122,8 @@ function createQueue({ dir, readOrder, writeOrder, readStatus, writeStatus, auth
     }
     if (!await authorized()) return;
     try {
-      if (!fs.existsSync(raw)) {
-        if (job.phase === "submitted") throw new Error("openai_resposta_interrompida");
+      if (!fs.existsSync(raw) || clip.layered(order)) {
+        if (job.phase === "submitted" && !fs.existsSync(raw)) throw new Error("openai_resposta_interrompida");
         const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "omascote-image-"));
         try {
           const form = await local(() => stopping || pausedUntil > Date.now() ? null : renderer.prepare(base, order, scratch));
@@ -106,21 +131,35 @@ function createQueue({ dir, readOrder, writeOrder, readStatus, writeStatus, auth
           if (stopping) return;
           if (!form || pausedUntil > Date.now()) return true;
           writeStatus(base, "em_producao");
-          // A crash after submission cannot safely be retried as a new paid edit.
           if (Array.isArray(form.artLines)) job.lines = form.artLines;
-          savePhase("submitted");
-          let bytes;
-          try { bytes = await renderer.generate(form); }
-          catch (error) {
-            if (!error.rateLimited) throw error;
-            job.rateLimits = (job.rateLimits || 0) + 1;
-            const fallback = Math.min(60000, 1000 * 2 ** Math.min(job.rateLimits - 1, 6));
-            pausedUntil = Math.max(pausedUntil, Date.now() + Math.max(1, error.retryAfterMs || fallback));
-            replace(cooldownFile, String(pausedUntil));
-            savePhase("queued"); // Only an explicit provider rejection is safe to resubmit.
-            return true;
+          const photo = () => submit(form, raw, "phase");
+          if (!clip.layered(order)) {
+            if (await photo()) return true;
+          } else {
+            const badge = form.crest;
+            const target = crest.assetPath(base, badge.key);
+            if (job.crestKey && job.crestKey !== badge.key) throw new Error("referencia_alterada");
+            job.crestKey = badge.key;
+            if (job.crestPhase === "submitted" && !fs.existsSync(target)) throw new Error("openai_resposta_interrompida");
+            if (badge.source && !fs.existsSync(target)) {
+              replace(target, await local(() => crest.forVideo(badge.source)));
+            }
+            const logo = () => submit(badge.form, target, "crestPhase");
+            // Prefer parallel edits without exceeding the existing global limit.
+            if (!fs.existsSync(target) && !fs.existsSync(raw) && active.size + extraRequests < maxConcurrent) {
+              extraRequests++;
+              try {
+                const results = await Promise.allSettled([photo(), logo()]);
+                const failed = results.find(r => r.status === "rejected");
+                if (failed) throw failed.reason;
+                if (results.some(r => r.value)) return true;
+              } finally { extraRequests--; }
+            } else {
+              if (await logo()) return true;
+              if (!await authorized()) return;
+              if (await photo()) return true;
+            }
           }
-          replace(raw, bytes);
         } finally { fs.rmSync(scratch, { force: true, recursive: true }); }
       }
       if (!await authorized()) return;
@@ -135,6 +174,7 @@ function createQueue({ dir, readOrder, writeOrder, readStatus, writeStatus, auth
       replace(path.join(base, "resultado_final.png"), result);
       const isClip = clip.isClip(order);
       const next = { ...order, status: isClip ? "em_producao" : "pronto", aprovado_cliente: false, baixado_cliente: false,
+        ...(clip.layered(order) ? { clip_crest_key: job.crestKey } : {}),
         image_delivered_revision: rev, [isClip ? "imagem_criada_em" : "resultado_enviado_em"]: new Date().toISOString(),
         descricao_instagram: job.caption || order.descricao_instagram || String(order.fields?.player_name || order.data || "") };
       writeOrder(base, next);
@@ -147,7 +187,7 @@ function createQueue({ dir, readOrder, writeOrder, readStatus, writeStatus, auth
       if (!owns(latest) || revision(latest) !== rev) return finish();
       if (latest.image_delivered_revision === rev) return;
       if (fs.existsSync(raw) && error.code && ["ENOSPC", "EIO", "EBUSY","EPERM"].includes(error.code)) throw error;
-      job.reason = /^openai_http_\d+$/.test(error.message) || error.message === "openai_resposta_interrompida"
+      job.reason = /^openai_http_\d+$/.test(error.message) || ["openai_resposta_interrompida","escudo_sem_transparencia"].includes(error.message)
         ? error.message : "erro_pipeline_imagem";
       savePhase("failed");
       await onFailure(base, readOrder(base), job.reason);
@@ -170,7 +210,7 @@ function createQueue({ dir, readOrder, writeOrder, readStatus, writeStatus, auth
       wakeTimer = setTimeout(() => { wakeTimer = undefined; pump(); },
         Math.min(pausedUntil - Date.now(), 2147483647)).unref();
     }
-    while (!stopping && active.size < maxConcurrent && pending.size && pausedUntil <= Date.now()) {
+    while (!stopping && active.size + extraRequests < maxConcurrent && pending.size && pausedUntil <= Date.now()) {
       const file = pending.values().next().value;
       pending.delete(file);
       active.add(file);

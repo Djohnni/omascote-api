@@ -199,11 +199,19 @@ test("Jogador + Escudo only releases a paid video after a protected preview, not
   const {__imageQueue}=require('./server');
   const old={...process.env}, originalGenerate=renderer.generate;
   const fixture=process.env.CLIP_E2E;
+  const playerName=fixture && process.env.CLIP_E2E_NAME || "JOA";
   process.env.PLAYER_CREST_CLOUD_ENABLED='true';
   process.env.PLAYER_CREST_OPENAI_API_KEY='offline-key';
   fs.writeFileSync(cloud.activationFile(dir),'verified');
-  let calls=0;
+  const silhouette=await sharp(Buffer.from('<svg width="256" height="256"><circle cx="128" cy="128" r="119" fill="blue"/></svg>')).png().toBuffer();
+  let calls=0,crestCalls=0;
   renderer.generate=async form=>{
+    if(form.get("background")==="transparent"){
+      crestCalls++;
+      assert.equal(form.get("output_format"),"png");
+      assert.equal(form.getAll("image[]").length,1);
+      return fixture && fs.existsSync(path.join(fixture,'modelo.png')) ? fs.readFileSync(path.join(fixture,'modelo.png')) : silhouette;
+    }
     calls++;
     assert(form.get("prompt").includes("sem close"));
     assert.equal(form.getAll("image[]").length,1);
@@ -218,8 +226,8 @@ test("Jogador + Escudo only releases a paid video after a protected preview, not
   const token=await guest(), authBot={Authorization:'Bearer '+bot};
   const create=()=>request(token,"POST","/pedidos",{multipart:{
     fields:{flyer_tipo:'jog_escudo',product_id:'jogador_escudo',schema_version:'2',client_request_id:'preview_jogador_clip_test',
-      data:'JOA',rodada:'Jogador + Escudo',art_credit_checkout:"1",delivery_mode:"image",
-      fields_json:JSON.stringify({player_name:'JOA',sport:'Futebol',delivery_mode:'image'})},
+      data:playerName,rodada:'Jogador + Escudo',art_credit_checkout:"1",delivery_mode:"image",
+      fields_json:JSON.stringify({player_name:playerName,player_position:'Atacante',sport:'Futebol',delivery_mode:'image'})},
     files:['mascote','escudo1'].map(field=>({field,filename:field+'.png',contentType:'image/png',
       data:fixture?fs.readFileSync(path.join(fixture,field+'.png')):original}))}});
   assert.equal((await post(token,'/bot/clipes/proximo')).status,403);
@@ -236,6 +244,7 @@ test("Jogador + Escudo only releases a paid video after a protected preview, not
   assert.equal((await post(token,url+'/gerar-pix')).status,409);
   await __imageQueue.tick();
   assert.equal(calls,1);
+  if(!fixture)assert.equal(crestCalls,1);
   const history=async()=>(await get(token,'/meus-pedidos')).json.pedidos[0];
   const before=await history();
   assert.equal(before.somente_video,true);
@@ -245,7 +254,7 @@ test("Jogador + Escudo only releases a paid video after a protected preview, not
   let video,preview;
   if(fixture){
     await require('node:util').promisify(require('node:child_process').execFile)(process.execPath,['pc-jogador/worker.cjs'],{
-      env:{...process.env,CLIP_TEST_URL:'http://127.0.0.1:'+local.address().port,CLIP_TEST_BOT:bot,CLIP_TEST_HOME:fixture,CLIP_ONCE:'1',CLIP_COPY_TEST:'1'},timeout:45000,windowsHide:true});
+      env:{...process.env,CLIP_TEST_URL:'http://127.0.0.1:'+local.address().port,CLIP_TEST_BOT:bot,CLIP_TEST_HOME:fixture,CLIP_ONCE:'1',CLIP_COPY_TEST:'1'},timeout:100000,windowsHide:true});
     video=fs.readFileSync(path.join(fixture,"clip.mp4"));
     preview=fs.readFileSync(path.join(fixture,"previa.mp4"));
   }else{
@@ -259,6 +268,11 @@ test("Jogador + Escudo only releases a paid video after a protected preview, not
     const headers={'X-Clip-Lease':job.lease};
     const prefix='/bot/clipes/'+job.key;
     assert.equal((await get(bot,prefix+'/arte')).status,409);
+    assert.equal((await request(token,'GET',prefix+'/escudo',{headers})).status,403);
+    const crest=await request(bot,'GET',prefix+'/escudo',{headers});
+    assert.equal(crest.status,200);
+    assert(await require('./src/orders/player-crest/crest').usable(crest.body));
+    assert((await request(bot,'GET',prefix+'/escudo',{headers})).body.equals(crest.body));
     const mp4=n=>Buffer.concat([Buffer.from('\0\0\0 ftypisommoovmdat'),Buffer.alloc(n,n%251)]);
     video=mp4(8192);preview=mp4(5000);
     const cover=await sharp(original).resize(720,1280).jpeg().toBuffer();
@@ -296,4 +310,5 @@ test("Jogador + Escudo only releases a paid video after a protected preview, not
   assert.equal(approved.status,200,approved.text);
   assert((await get(null,approved.json.download_path)).body.equals(video));
   assert.equal(calls,1);
+  if(!fixture)assert.equal(crestCalls,1);
 });

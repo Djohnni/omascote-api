@@ -5,6 +5,7 @@ const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const sharp = require("sharp");
 const { isClip, layered } = require("./clip");
+const crest = require("./crest");
 const { protectedJpeg } = require("../image-preview");
 const catalog = require("../catalog/catalog");
 
@@ -39,7 +40,8 @@ async function prepare(base, order, scratch) {
     const { format } = await sharp(bytes, { limitInputPixels: 60000000 }).metadata();
     if (!mime[format]) throw new Error("referencia_invalida");
     if(layered(order) && field==="escudo1"){
-      // Describe the colours only. The badge itself belongs to the animated layer.
+      // Two isolated inputs. Only the player's edit receives the lighting colours.
+      form.crest = await crest.prepare(bytes, form.clipOrder);
       const pixels=await sharp(bytes,{limitInputPixels:60000000}).resize(64,64,{fit:"inside"}).toColourspace("srgb").ensureAlpha().raw().toBuffer();
       const colors=require("../../../pc-jogador/palette.cjs").palette(pixels);
       prompt+="\nUse luzes com as cores "+colors.main+" e "+colors.accent+" no ambiente, sem modificar o uniforme.";
@@ -97,7 +99,9 @@ async function generate(form) {
   const payload = await response.json();
   if (form.clipOrder && payload.usage) {
     const {input_tokens, input_tokens_details, output_tokens} = payload.usage;
-    console.log("[clipe_consumo]",JSON.stringify({id:form.clipOrder, model,input_tokens,input_tokens_details,output_tokens}));
+    console.log("[clipe_consumo]",JSON.stringify({id:form.clipOrder, model:form.get("model"),
+      layer: form.get("background")==="transparent" ? "escudo" : "jogador",
+      input_tokens,input_tokens_details,output_tokens}));
   }
   const encoded = payload.data?.[0]?.b64_json;
   if (typeof encoded !== "string" || !encoded.length) throw new Error("openai_sem_imagem");
