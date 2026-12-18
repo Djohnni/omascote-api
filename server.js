@@ -47,7 +47,7 @@ const {
   BrowserHandoffStoreError
 } = require("./src/auth/browser-handoff-store");
 const { createRadarConfig } = require("./src/config/radar");
-const { createCorsOriginAllowlist } = require("./src/config/cors");
+const { createCorsOptions } = require("./src/config/cors");
 const { readJwtSecret } = require("./src/config/auth");
 const { getBuildInfo } = require("./src/config/build-info");
 const { createPool, checkDatabase, getMigrationStatus } = require("./src/db/pool");
@@ -332,10 +332,7 @@ app.use(radarObservability.requestContext);
 app.use(radarObservability.httpMetrics);
 
 // CORS: permite somente origens explicitamente confiaveis.
-app.use(cors({
-  origin: createCorsOriginAllowlist(),
-  credentials: false
-}));
+app.use(cors(createCorsOptions()));
 
 const authBrowserHandoffJsonParser = express.json({ limit: "2kb" });
 app.use("/auth/browser-handoff", (req, res, next) => {

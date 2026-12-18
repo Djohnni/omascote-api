@@ -32,4 +32,19 @@ function createCorsOriginAllowlist(env = process.env) {
   ])]);
 }
 
-module.exports = { PRODUCTION_ORIGINS, normalizeOrigin, createCorsOriginAllowlist };
+function createCorsOptions(env = process.env) {
+  const geral = { origin: createCorsOriginAllowlist(env), credentials: false };
+  // A iA4tube compartilha somente o formulário público, sem acesso ao painel.
+  const natal = {
+    ...geral,
+    origin: [...geral.origin, "https://ia4tube.com", "https://www.ia4tube.com"],
+    methods: ["POST"]
+  };
+  return (req, callback) => {
+    const envio = req.path === "/natal/pedidos" &&
+      (req.method === "POST" || req.method === "OPTIONS");
+    callback(null, envio ? natal : geral);
+  };
+}
+
+module.exports = { PRODUCTION_ORIGINS, normalizeOrigin, createCorsOriginAllowlist, createCorsOptions };

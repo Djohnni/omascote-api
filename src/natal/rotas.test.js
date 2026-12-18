@@ -9,6 +9,8 @@ const fs = require("node:fs/promises");
 const http = require("node:http");
 const path = require("node:path");
 const express = require("express");
+const cors = require("cors");
+const { createCorsOptions } = require("../config/cors");
 const sharp = require("sharp");
 const { createNatalRouter } = require("./rotas");
 
@@ -34,6 +36,7 @@ async function iniciar(t, opcoes = {}) {
   let origem;
   async function subir() {
     const app = express();
+    app.use(cors(createCorsOptions({})));
     app.use("/natal", createNatalRouter({
       dataDir,
       auth(req, res, next) {
@@ -54,13 +57,13 @@ async function iniciar(t, opcoes = {}) {
   const solicitar = (rota, opcoes = {}) => fetch(origem + rota, {
     redirect: "error", signal: AbortSignal.timeout(6000), ...opcoes
   });
-  function enviar(dados = {}, bytes = logo, mime = "image/png") {
+  function enviar(dados = {}, bytes = logo, mime = "image/png", headers = {}) {
     const body = new FormData();
     const entrada = { requestId: randomUUID(), nome: " Mercado   Exemplo ", ramo: " Supermercado ",
       whatsapp: "+55 (11) 90000-1234", ...dados };
     for (const [k, v] of Object.entries(entrada)) if (v != null) body.append(k, v);
     if (bytes) body.append("logo", new Blob([bytes], { type: mime }), "logo.png");
-    return solicitar("/pedidos", { method: "POST", body });
+    return solicitar("/pedidos", { method: "POST", body, headers });
   }
   const admin = (sufixo = "", dados, usuario = "admin") => solicitar("/admin/pedidos" + sufixo, {
     headers: { Authorization: usuario, "Content-Type": "application/json" },
@@ -68,10 +71,55 @@ async function iniciar(t, opcoes = {}) {
   });
   const listar = async () => (await (await admin()).json()).pedidos;
   const atualizar = (codigo, status, reserva) => admin("/" + codigo + "/status", { status, reserva });
-  const soLogo = (dados = {}, bytes = logo, mime) => enviar(
-    { nome: null, ramo: null, whatsapp: null, ...dados }, bytes, mime);
+  const soLogo = (dados = {}, bytes = logo, mime, headers) => enviar(
+    { nome: null, ramo: null, whatsapp: null, ...dados }, bytes, mime, headers);
   return { origem, dataDir, subir, enviar, soLogo, solicitar, admin, listar, atualizar };
 }
+
+test("Mascote e iA4tube recebem o código e compartilham a fila de Natal", async t => {
+  const { soLogo, listar } = await iniciar(t);
+  const mascote = "https://omascote.com.br";
+  const ia4tube = "https://ia4tube.com";
+  const logoA = await foto(128, 96).png().toBuffer();
+  const logoB = await foto(150, 150).png().toBuffer();
+  const codigos = [];
+  for (const [Origin, logo] of [[mascote, logoA], [ia4tube, logoB]]) {
+    const res = await soLogo({}, logo, "image/png", { Origin });
+    assert.equal(res.status, 201);
+    assert.equal(res.headers.get("access-control-allow-origin"), Origin);
+    assert.equal(res.headers.get("access-control-allow-credentials"), null);
+    codigos.push((await res.json()).codigo);
+  }
+  assert.equal(new Set(codigos).size, 2);
+  const repetido = await soLogo({}, logoA, "image/png", { Origin: ia4tube });
+  assert.equal(repetido.status, 200);
+  assert.equal((await repetido.json()).codigo, codigos[0]);
+  assert.deepEqual((await listar()).map(p => p.codigo).sort(), codigos.sort());
+});
+
+test("CORS da iA4tube só vale para enviar logos ao formulário de Natal", async t => {
+  const { solicitar, listar } = await iniciar(t);
+  const preflight = (rota, Origin) => solicitar(rota, {
+    method: "OPTIONS", headers: { Origin, "Access-Control-Request-Method": "POST" }
+  });
+  for (const site of ["https://ia4tube.com", "https://www.ia4tube.com"]) {
+    const envio = await preflight("/pedidos", site);
+    assert.equal(envio.headers.get("access-control-allow-origin"), site);
+    assert.equal(envio.headers.get("access-control-allow-methods"), "POST");
+    for (const rota of ["/admin/pedidos", "/admin/pedidos/exemplo/status", "/outro"]) {
+      assert.equal((await preflight(rota, site)).headers.get("access-control-allow-origin"), null);
+    }
+    const leitura = await solicitar("/pedidos", { headers: { Origin: site } });
+    assert.equal(leitura.headers.get("access-control-allow-origin"), null);
+    const erro = await solicitar("/pedidos", { method: "POST", headers: { Origin: site } });
+    assert.equal(erro.status, 415);
+    assert.equal(erro.headers.get("access-control-allow-origin"), site);
+  }
+  for (const site of ["http://ia4tube.com", "https://ia4tube.com.exemplo.org"]) {
+    assert.equal((await preflight("/pedidos", site)).headers.get("access-control-allow-origin"), null);
+  }
+  assert.deepEqual(await listar(), []);
+});
 
 async function recusa(res, status) {
   assert.equal(res.status, status);
