@@ -372,7 +372,12 @@ async function main(){
  const emblem=prepareEmblem(await loadImage(crestFile));
  colors=emblem.colors;
  prep();prepArt();
- paintIntro=intro(emblem,title||"EM DESTAQUE",{glow,fog,glitter,flare,beam});
+ const [maskFile,coverFile,position]=process.argv.slice(7);
+ let draw=render;
+ if(maskFile){
+   const matte=await loadImage(maskFile);
+   draw=require("./motion.cjs").motion({image,matte,emblem,title,position,gfx,beam,fog,sparks,glow,flare,ember});
+ }else paintIntro=intro(emblem,title||"EM DESTAQUE",{glow,fog,glitter,flare,beam});
  const ff=program=>program+(process.platform==="win32"?".exe":"");
  fs.writeFileSync(af,audio());fs.writeFileSync(logo,protectedOverlay());
  const codec=process.env.PLAYER_CLIP_CPU==="1" ?
@@ -387,11 +392,13 @@ async function main(){
  const encoder=spawn(ff("ffmpeg"),args,{stdio:['pipe','ignore','inherit'],windowsHide:true,timeout:75000});
  const closed=once(encoder,"close");
  encoder.stdin.on("error",()=>{});
+ try{
  for(let i=0;i<seconds*24;i++){
-   render(i/24);
+   draw(i/24);
+   if(i===0 && coverFile)fs.writeFileSync(coverFile,outCanvas.toBuffer("image/jpeg",88));
    if(!encoder.stdin.write(Buffer.from(outCanvas.data())))await once(encoder.stdin,"drain");
  }
- encoder.stdin.end();
+ }finally{encoder.stdin.end();}
  const [status]=await closed;
  if(status)throw Error("encoder");
  for(const file of [output,previewFile]){

@@ -6,8 +6,10 @@ const { randomUUID, createHash } = require("node:crypto");
 const multer = require("multer");
 const sharp = require("sharp");
 
-const version = "player_crest_clip_v1";
-const isClip = p => p?.categoria === "jogador_escudo" && p.entrega === version;
+const version = "player_crest_clip_v2";
+const legacyVersion = "player_crest_clip_v1";
+const layered = p => p?.categoria === "jogador_escudo" && p.entrega === version;
+const isClip = p => layered(p) || (p?.categoria === "jogador_escudo" && p.entrega === legacyVersion);
 const video = "resultado_video.mp4", sample = "previa_video.mp4";
 const revision = p => p?.ajuste_solicitado_em || "original";
 const delivered = p => isClip(p) && p.clip_revision === revision(p);
@@ -59,17 +61,20 @@ function create({dir, read, write, status, setStatus}) {
     }
     return {job,p};
   }
-  function claim(){
+  function claim(canLayer){
     if (!fs.existsSync(dir)) return;
     const jobs = fs.readdirSync(dir).filter(f=>f.endsWith(".json")).map(f=>f.slice(0,-5))
       .filter(key=>(leases.get(key)?.until||0)<Date.now())
       .sort((a,b)=>fs.statSync(file(a)).birthtimeMs-fs.statSync(file(b)).birthtimeMs);
     for(const key of jobs){
       const current = get(key);
-      if (!current || current.job.retryAt > Date.now()) continue;
+      if (!current || current.job.retryAt > Date.now() || (layered(current.p) && !canLayer)) continue;
       const lease = randomUUID();
       leases.set(key,{lease,until:Date.now()+120000});
-      return {key,lease,orderId:path.basename(current.job.base),name:info(current.p),queued_ms:Date.now()-current.job.since};
+      const position=String(current.p.fields?.player_position || current.p.fields?.players?.[0]?.posicao || "")
+        .replace(/[\p{N}\p{C}#]+/gu," ").trim().slice(0,50);
+      return {key,lease,orderId:path.basename(current.job.base),name:info(current.p),
+        ...(layered(current.p) ? {layered:true,position} : {}),queued_ms:Date.now()-current.job.since};
     }
   }
   const claimPath="/bot/clipes";
@@ -85,8 +90,9 @@ function create({dir, read, write, status, setStatus}) {
       next();
     }
     app.post(claimPath+"/proximo",auth,admin,wrap(async(req,res)=>{
-      lastSeen=Date.now();
-      let job=claim();
+      const canLayer=req.body?.renderer===version;
+      if(canLayer)lastSeen=Date.now();
+      let job=claim(canLayer);
       if(!job && req.body?.wait===true && waiters.size<4) {
         await new Promise(resolve=>{
           const done=()=>{clearTimeout(timer); waiters.delete(done);res.off("close",done);resolve();};
@@ -94,7 +100,7 @@ function create({dir, read, write, status, setStatus}) {
           waiters.add(done);res.once("close",done);
         });
         if(res.destroyed) return;
-        job=claim();
+        job=claim(canLayer);
       }
       res.json({ok:true,job:job||null});
     }));
@@ -119,8 +125,8 @@ function create({dir, read, write, status, setStatus}) {
       }
       res.json({ok:true});
     });
-    const upload=multer({storage:multer.memoryStorage(),limits:{files:2,fields:0,fileSize:6*1024*1024}})
-      .fields([{name:"final",maxCount:1},{name:"previa",maxCount:1}]);
+    const upload=multer({storage:multer.memoryStorage(),limits:{files:3,fields:0,fileSize:6*1024*1024}})
+      .fields([{name:"final",maxCount:1},{name:"previa",maxCount:1},{name:"capa",maxCount:1}]);
     app.post(claimPath+"/:key/pronto",auth,admin,leased,upload,leased,wrap(async(req,res)=>{
       const {key}=req.params;
       const {job,p}=get(key);
@@ -128,7 +134,17 @@ function create({dir, read, write, status, setStatus}) {
       const mp4=b=>b?.length>4000 && b.toString("ascii",4,8)==="ftyp" &&
         b.includes(Buffer.from("moov")) && b.includes(Buffer.from("mdat"));
       if(!mp4(final)|| !mp4(preview) || preview.length>=final.length || preview.length>1200000) return res.sendStatus(422);
-      for(const [name,bytes] of [[video,final],[sample,preview]]) {
+      const files=[[video,final],[sample,preview]];
+      if(layered(p)){
+        const cover=req.files?.capa?.[0]?.buffer;
+        if(!cover || cover.length>850000)return res.sendStatus(422);
+        const meta=await sharp(cover,{limitInputPixels:1200000}).metadata().catch(()=>null);
+        if(meta?.format!=="jpeg" || meta.width!==720 || meta.height!==1280)return res.sendStatus(422);
+        const protectedCover=await require("../image-preview").protectedJpeg(cover);
+        if(leases.get(key)?.lease!==req.get("X-Clip-Lease") || !get(key))return res.sendStatus(409);
+        files.push(["preview_ia4tube.jpg",protectedCover]);
+      }
+      for(const [name,bytes] of files) {
         const dest=path.join(job.base,name);
         fs.writeFileSync(dest+".tmp",bytes);
         fs.renameSync(dest+".tmp",dest);
@@ -147,4 +163,4 @@ function create({dir, read, write, status, setStatus}) {
   return {mount,enqueue,online};
 }
 
-module.exports={version,isClip,delivered,ready,create,sample};
+module.exports={version,layered,isClip,delivered,ready,create,sample};

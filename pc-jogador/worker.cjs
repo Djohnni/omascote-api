@@ -9,6 +9,10 @@ const root=process.env.CLIP_TEST_URL||production;
 const local=/^http:\/\/127\.0\.0\.1:\d+$/.test(root);
 if(root!==production && !local) throw Error("Host inválido");
 const home=local ? process.env.CLIP_TEST_HOME : __dirname;
+const modelDir=local && process.env.CLIP_MODEL_DIR || __dirname;
+const python=process.env.PLAYER_CLIP_PYTHON || path.join(process.env.LOCALAPPDATA||"","Python","pythoncore-3.14-64","python.exe");
+const supportsLayers=()=>[python,path.join(modelDir,'person.onnx'),path.join(os.homedir(),'.u2net','isnet-general-use.onnx'),
+  path.join(__dirname,'segment.py'),path.join(__dirname,'motion.cjs')].every(f=>fs.existsSync(f));
 const token=()=>local ? process.env.CLIP_TEST_BOT : fs.readFileSync(path.resolve(__dirname,"../bot_token.txt"),"utf8").trim();
 function log(event, data={}) {
   const line=JSON.stringify({at:new Date().toISOString(),event,...data});
@@ -38,10 +42,18 @@ async function task(job) {
       fs.writeFileSync(file(name+".png"),bytes);
       return bytes.length;
     }));
-    step="render";
     const inputReady=Date.now();
     const args=[path.join(__dirname,"render.cjs"),file("arte.png"),file("clip.mp4"),file("escudo.png"),file("previa.mp4"),job.name];
-    const opts={windowsHide:true,cwd:tmp,timeout:88000};
+    let maskMs=0;
+    if(job.layered){
+      step="mask";
+      await run(python,["-B",path.join(__dirname,"segment.py"),file("arte.png"),file("mask.png"),modelDir],
+        {windowsHide:true,cwd:tmp,timeout:35000});
+      maskMs=Date.now()-inputReady;
+      args.push(file("mask.png"),file("cover.jpg"),job.position||"");
+    }
+    step="render";
+    const opts={windowsHide:true,cwd:tmp,timeout:58000};
     let result;
     try{result=await run(process.execPath,args,opts)}
     catch(error){
@@ -56,9 +68,13 @@ async function task(job) {
       form.append(name,new Blob([bytes],{type:"video/mp4"}),filename);
       if(local && process.env.CLIP_COPY_TEST==="1")fs.copyFileSync(file(filename),path.join(home,filename));
     }
+    if(job.layered){
+      const jpg=fs.readFileSync(file("cover.jpg"));
+      form.append("capa",new Blob([jpg],{type:"image/jpeg"}),"cover.jpg");
+    }
     await api(job.key+"/pronto",job,form);
     log("pronto",{queue_ms:job.queued_ms,download_ms:inputReady-start,input_bytes:sizes,
-      render_ms:rendered-inputReady,upload_ms:Date.now()-rendered,total_ms:Date.now()-start,
+      mask_ms:maskMs,render_ms:rendered-inputReady-maskMs,upload_ms:Date.now()-rendered,total_ms:Date.now()-start,
       bytes:metrics.final,preview_bytes:metrics.preview});
   }catch(e){
     log("retry",{step,status:e.status||0});
@@ -72,9 +88,9 @@ async function main(){
   let failures=0,count=0;
   for(;;) {
     try{
-      const res=await api("proximo",null,JSON.stringify({wait:true}));
+      const res=await api("proximo",null,JSON.stringify({wait:true,renderer:supportsLayers()?"player_crest_clip_v2":"player_crest_clip_v1"}));
       const {job}=await res.json();
-      if(failures || count%20===0)log("online");
+      if(failures || count%20===0)log("online",{layers:supportsLayers()});
       count++;failures=0;
       if(job){
         await task(job);
@@ -92,5 +108,5 @@ else{
  // One resident process. Windows releases the loopback socket if it stops.
  const lock=require("node:net").createServer(socket=>socket.end());
  lock.on("error",()=>process.exit(1));
- lock.listen(41739,"127.0.0.1",()=>main().catch(()=>process.exit(1)));
+ lock.listen(41740,"127.0.0.1",()=>main().catch(()=>process.exit(1)));
 }

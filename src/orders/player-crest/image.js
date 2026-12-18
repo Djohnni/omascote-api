@@ -4,7 +4,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const sharp = require("sharp");
-const { isClip } = require("./clip");
+const { isClip, layered } = require("./clip");
 const { protectedJpeg } = require("../image-preview");
 const catalog = require("../catalog/catalog");
 
@@ -18,15 +18,16 @@ function buildPrompt(order) {
     input: JSON.stringify(order), encoding: "utf8", timeout: 10000, windowsHide: true,
   });
   if (result.error || result.status !== 0 || !result.stdout.trim()) throw new Error("prompt_indisponivel");
-  return result.stdout + (isClip(order) ? "\nA arte será o quadro final de um vídeo. Mantenha o atleta inteiro dentro do quadro, sem close ou zoom e sem inventar partes do corpo ausentes da foto. Não inclua número do jogador, nem mesmo na camisa ou no calção. Não altere datas ou texto do escudo. Coloque o nome no rodapé, abaixo do jogador. Mantenha o nome legível." : "");
+  return result.stdout + (isClip(order) && !layered(order) ? "\nA arte será o quadro final de um vídeo. Mantenha o atleta inteiro dentro do quadro, sem close ou zoom e sem inventar partes do corpo ausentes da foto. Não inclua número do jogador, nem mesmo na camisa ou no calção. Não altere datas ou texto do escudo. Coloque o nome no rodapé, abaixo do jogador. Mantenha o nome legível." : "");
 }
 
 async function prepare(base, order, scratch) {
   if (catalog.owns(order)) return catalog.prepare(base, order, scratch);
   const form = new FormData();
+  let prompt=buildPrompt(order);
   if (isClip(order)) form.clipOrder = path.basename(base);
   for (const [key, value] of Object.entries({
-    model, prompt: buildPrompt(order), size: "864x1536", quality: "medium", output_format: "jpeg", n: "1",
+    model, prompt, size: "864x1536", quality: "medium", output_format: "jpeg", n: "1",
   })) form.append(key, value);
   for (const [field, filename] of [["mascote", "mascote.png"], ["escudo1", "escudo1.png"]]) {
     const source = await openAsBlob(path.join(base, filename));
@@ -37,6 +38,14 @@ async function prepare(base, order, scratch) {
     }
     const { format } = await sharp(bytes, { limitInputPixels: 60000000 }).metadata();
     if (!mime[format]) throw new Error("referencia_invalida");
+    if(layered(order) && field==="escudo1"){
+      // Describe the colours only. The badge itself belongs to the animated layer.
+      const pixels=await sharp(bytes,{limitInputPixels:60000000}).resize(64,64,{fit:"inside"}).toColourspace("srgb").ensureAlpha().raw().toBuffer();
+      const colors=require("../../../pc-jogador/palette.cjs").palette(pixels);
+      prompt+="\nUse luzes com as cores "+colors.main+" e "+colors.accent+" no ambiente, sem modificar o uniforme.";
+      form.set("prompt",prompt);
+      continue;
+    }
     form.append("image[]", source.slice(0, source.size, mime[format]), field + "." + format);
   }
   return form;

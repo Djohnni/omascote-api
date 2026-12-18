@@ -213,4 +213,4 @@ function intro({image,colors:c,framed},name,{glow,fog,glitter,flare,beam}) {
     g.restore();
   };
 }
-module.exports={intro};
+module.exports={intro,titleLines};
