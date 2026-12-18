@@ -10,6 +10,7 @@ const { promisify } = require("node:util");
 const express = require("express");
 const multer = require("multer");
 const sharp = require("sharp");
+const { criarContador, siteIa4tube } = require("./contador");
 
 const MB = 1024 * 1024;
 const LIMITE_LOGO = 8 * MB;
@@ -91,6 +92,7 @@ function createNatalRouter({ dataDir, auth, isAdmin, ip, limitePorHora = 30,
       !Number.isSafeInteger(prazoEnvioMs) || prazoEnvioMs < 1) throw new TypeError("Limites de Natal inválidos.");
   const router = express.Router();
   const base = path.resolve(dataDir, "natal");
+  const contador = criarContador(dataDir);
   const porCodigo = new Map(), porId = new Map(), limites = new Map();
   let iniciado = false, fila = Promise.resolve(), enviando = 0;
 
@@ -271,6 +273,17 @@ function createNatalRouter({ dataDir, auth, isAdmin, ip, limitePorHora = 30,
     next();
   });
 
+  router.post("/contar", (req, res, next) => {
+    if (!siteIa4tube(req)) return res.sendStatus(403);
+    if (!req.is("text/plain")) return res.sendStatus(415);
+    if (!contador.admitir(ip(req) || req.ip)) return res.sendStatus(429);
+    next();
+  }, express.text({ limit: 24, inflate: false }), rota(async (req, res) => {
+    if (!["entrada", "video", "fim", "whatsapp"].includes(req.body)) return res.sendStatus(400);
+    await contador.somar(req.body);
+    res.status(204).end();
+  }));
+
   router.post("/pedidos", rota(async (req, res) => {
     limitar(ip(req) || req.ip || "local", res);
     exigir(req.is("multipart/form-data"), 415, "Envie o formulário com a logo.");
@@ -288,6 +301,11 @@ function createNatalRouter({ dataDir, auth, isAdmin, ip, limitePorHora = 30,
       const resultado = await exclusivo(async () => criar(dados, {
         mimetype: req.file.mimetype, buffer: await fs.readFile(req.file.path)
       }));
+      // Só uma criação confirmada na fila vale uma logo. Uma falha estatística nunca
+      // impede a entrega do código ou provoca novo envio para a produção.
+      if (resultado.criado && siteIa4tube(req)) {
+        contador.somar("logos").catch(() => console.warn("Natal: falha ao contabilizar logo."));
+      }
       res.status(resultado.criado ? 201 : 200).json({ ok: true, codigo: resultado.codigo });
     } finally {
       liberar();
@@ -299,6 +317,10 @@ function createNatalRouter({ dataDir, auth, isAdmin, ip, limitePorHora = 30,
     exigir(isAdmin(req) === true, 403, "Acesso exclusivo do administrador.");
     next();
   });
+
+  router.get("/admin/contagem", rota(async (req, res) => {
+    res.json({ ok: true, ...await contador.ler() });
+  }));
 
   router.get("/admin/pedidos", rota(async (req, res) => {
     const pedidos = await exclusivo(() => [...porCodigo.values()].filter(p => p.status !== "pronto")

@@ -97,7 +97,60 @@ test("Mascote e iA4tube recebem o código e compartilham a fila de Natal", async
   assert.deepEqual((await listar()).map(p => p.codigo).sort(), codigos.sort());
 });
 
-test("CORS da iA4tube só vale para enviar logos ao formulário de Natal", async t => {
+
+test("Contagem da iA4tube isolada, agregada e privada, inclusive após reiniciar", async t => {
+  const { solicitar, soLogo, subir, listar } = await iniciar(t);
+  const ia = "https://ia4tube.com", mascote = "https://omascote.com.br";
+  const dados = (Authorization = "admin") => solicitar("/admin/contagem", { headers: { Authorization, Origin: ia } });
+  const postar = (body, Origin = ia) => solicitar("/contar", { method: "POST", body, headers: { Origin } });
+  assert.equal((await solicitar("/admin/contagem")).status, 401);
+  assert.equal((await dados("usuario")).status, 403);
+  const painel = await dados();
+  assert.equal(painel.headers.get("access-control-allow-origin"), null);
+  assert.equal(painel.headers.get("cache-control"), "private, no-store");
+  assert.deepEqual((await painel.json()).dias, []);
+  for (const origem of [mascote, ia + ".outra.org", "null", "http://ia4tube.com"]) {
+    const resposta = await postar("entrada", origem);
+    assert.equal(resposta.status, 403);
+    assert.equal(resposta.headers.get("access-control-allow-origin"), null);
+  }
+  for (const valor of ["logos", "constructor", "NT-1234567890", "um email", "video\n"]) {
+    assert.equal((await postar(valor)).status, 400);
+  }
+  assert.equal((await postar("a".repeat(1000))).status, 413);
+  const envios = await Promise.all(Array.from({ length: 20 }, () => postar("entrada")));
+  assert.ok(envios.every(r => r.status === 204 && r.headers.get("access-control-allow-origin") === ia));
+  for (const nome of ["video", "fim", "whatsapp"]) assert.equal((await postar(nome)).status, 204);
+  assert.equal((await listar()).length, 0);
+  const logo = await foto(100, 70).png().toBuffer();
+  const enviar = (arquivo, Origin = ia) => soLogo({}, arquivo, "image/png", { Origin });
+  assert.equal((await enviar(Buffer.from("invalido"))).status, 422);
+  assert.equal((await enviar(logo)).status, 201);
+  assert.equal((await enviar(logo)).status, 200);
+  assert.equal((await enviar(await foto(98, 71).png().toBuffer(), mascote)).status, 201);
+  const resultado = await (await dados()).json();
+  assert.deepEqual(resultado.dias, [{ data: resultado.hoje, entrada: 20, video: 1, fim: 1, logos: 1, whatsapp: 1 }]);
+  await subir();
+  assert.deepEqual(await (await dados()).json(), resultado);
+});
+
+test("Dias de Brasília e controle temporário independente da fila", async t => {
+  const { criarContador } = require("./contador");
+  const { dataDir } = await iniciar(t);
+  let hora = Date.parse("2026-12-19T02:59:59.800Z");
+  const medidor = criarContador(dataDir, () => hora);
+  for (let i = 0; i < 240; i++) assert.equal(medidor.admitir("local"), true);
+  assert.equal(medidor.admitir("local"), false);
+  await medidor.somar("entrada");
+  hora += 400;
+  assert.equal(medidor.admitir("local"), true);
+  await medidor.somar("video");
+  const leitura = await medidor.ler();
+  assert.equal(leitura.hoje, "2026-12-19");
+  assert.deepEqual(leitura.dias.map(d => [d.data, d.entrada, d.video]), [["2026-12-19", 0, 1], ["2026-12-18", 1, 0]]);
+});
+
+test("CORS do formulário de Natal não permite acessar o painel pela iA4tube", async t => {
   const { solicitar, listar } = await iniciar(t);
   const preflight = (rota, Origin) => solicitar(rota, {
     method: "OPTIONS", headers: { Origin, "Access-Control-Request-Method": "POST" }

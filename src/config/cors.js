@@ -34,13 +34,16 @@ function createCorsOriginAllowlist(env = process.env) {
 
 function createCorsOptions(env = process.env) {
   const geral = { origin: createCorsOriginAllowlist(env), credentials: false };
-  // A iA4tube compartilha somente o formulário público, sem acesso ao painel.
+  // O formulário e a contagem são públicos. O painel continua exclusivo do administrador.
   const natal = {
     ...geral,
     origin: [...geral.origin, "https://ia4tube.com", "https://www.ia4tube.com"],
     methods: ["POST"]
   };
   return (req, callback) => {
+    if (req.path === "/natal/contar" && (req.method === "POST" || req.method === "OPTIONS")) {
+      return callback(null, { ...natal, origin: ["https://ia4tube.com"] });
+    }
     const envio = req.path === "/natal/pedidos" &&
       (req.method === "POST" || req.method === "OPTIONS");
     callback(null, envio ? natal : geral);
