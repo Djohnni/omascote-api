@@ -38,6 +38,8 @@ def spaced(image, box, text):
 
 
 def candidate(label):
+    if re.search(r"www|@|\.(?:com|net|org|br)\b|://",label,re.I):
+        return None
     name = re.sub(r"\s+", " ", label.upper().replace(".","").strip())
     name = re.sub(r"(?:19|20)\d{2}$", "", name).strip()
     if not re.fullmatch(r"[A-ZÀ-ÖØ-Þ]+(?:[ '-][A-ZÀ-ÖØ-Þ]+){0,5}", name):
