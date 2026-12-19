@@ -15,7 +15,7 @@ ROOT = Path(__file__).parent
 COMPOSITION_RULES = "\n\nREGRAS OBRIGATÓRIAS DE COMPOSIÇÃO — JOGADOR + ESCUDO:\n- MOSTRE O JOGADOR UMA ÚNICA VEZ. Use apenas o recorte principal da foto original, mantendo rosto, pose e uniforme. Não repita o jogador nem o rosto no fundo: sem retrato ampliado, sombra com a silhueta do jogador, montagem ou dupla exposição. O fundo deve mostrar apenas o ambiente escolhido, sem cópia do atleta.\n- MANTENHA O ESCUDO ORIGINAL INTEIRO E VISÍVEL. Posicione o escudo separado do jogador, ao lado dele, com espaço livre entre os dois. Nenhuma parte do corpo, mão, uniforme, texto, borda da imagem ou efeito pode cobrir qualquer parte do escudo. O contorno e todas as letras, números e detalhes devem estar visíveis e legíveis desde o primeiro quadro. Se faltar espaço, reposicione ou redimensione o escudo proporcionalmente. Nunca recorte, distorça, redesenhe ou complete o escudo.\n- FIDELIDADE DO ESCUDO É PRIORIDADE MÁXIMA. Use o arquivo original do escudo inteiro como elemento gráfico importado, nunca uma versão desenhada pela IA. Compare a arte com o arquivo antes de finalizar: mantenha exatamente a quantidade de estrelas, inclusive zero, e preserve a posição, o tamanho relativo, o formato e a cor de cada uma, mesmo quando estiver acima ou fora do contorno. Preserve também letras pequenas, datas, monogramas, linhas finas, bordas, símbolos, espaços vazados e cores. Não acrescente, remova, mova, substitua, simplifique ou reconstrua nenhum detalhe. Não aplique iluminação, textura ou efeito por cima do escudo. Para integrá-lo, só reposicione ou redimensione o arquivo inteiro proporcionalmente e aplique sombra ou brilho por fora, sem sobrepor ou apagar nenhum detalhe. Se a referência for pouco nítida, use o arquivo como está; não invente o que não dá para ler."
 
 def motion_plate(order, model, fields, other_sport):
-    """A clean background and one player. The local renderer owns badge and text."""
+    """One photograph of the player in the venue. The PC animates the badge and title."""
     sport = get_order_sport(model) or "futebol"
     if other_sport:
         setting = f"Ambiente realista de {sport}, respeitando a modalidade e a cena do cliente."
@@ -27,24 +27,14 @@ def motion_plate(order, model, fields, other_sport):
             "Estádio lotado à noite, atmosfera cinematográfica, refletores no alto, arquibancada "
             "suavemente desfocada, luz recortando o ombro e gramado visível embaixo."
         )
-        if order.get("clip_source") == "photo_v1":
-            setting = setting.replace("jogador e escudo como foco principal, ", "")
-        else:
-            setting = setting.replace("jogador e escudo", "jogador")
-    if order.get("clip_source") == "photo_v1":
-        return f"""Fotografia esportiva vertical 9:16 de um cenário vazio para composição em camadas.
-Ambiente de {sport}: {setting}
-Somente o local de jogo. SEM pessoas, jogadores, mascotes, silhuetas, troféus, escudos,
-letras, números, placas, publicidade ou marca d'água. Não desenhe uniforme ou personagem.
-Câmera na altura do tórax, perspectiva frontal ampla. Mantenha a superfície de jogo
-da linha de horizonte até o rodapé. Iluminação de estádio com refletores nos cantos,
-feixes de luz atravessando leve névoa, profundidade de campo, contraste fotográfico realista.
-Os pés do atleta serão inseridos em pós-produção a 30% da largura e 74% da altura.
-Deixe essa área desimpedida, com chão visível. Fundo suave no alto à direita para
-receber a marca na montagem. Rodapé mais escuro, sem moldura ou faixa gráfica."""
+        setting = setting.replace("jogador e escudo", "jogador")
     return f"""Produza uma fotografia esportiva vertical 9:16 de alto nível editorial para a base de um vídeo.
 Use apenas a pessoa real da foto de referência, UMA única vez. Preserve rigorosamente rosto, idade,
 expressão, pele, cabelo, pose, mãos, uniforme e patrocinadores. Preserve a identidade e o ângulo da câmera.
+Crie o jogador e o ambiente juntos na mesma fotografia, como se a pessoa tivesse sido fotografada ali.
+Faça a luz do local incidir naturalmente no rosto, no corpo e nas dobras do tecido. Harmonize direção da
+luz, sombras, perspectiva, nitidez e reflexos. Se os pés estiverem visíveis, apoie-os no piso com sombras
+de contato coerentes. Evite aparência de recorte colado, halo, contorno artificial ou pessoa flutuando.
 Se houver corpo inteiro, mantenha-o inteiro, dos pés à cabeça. Se a foto for um retrato, mantenha o retrato,
 sem inventar pernas ou completar partes ausentes, sem close, sem zoom e sem cortar o rosto.
 Mantenha a pessoa à esquerda, centro do rosto próximo de 27% da largura, cabeça na área superior.
@@ -55,10 +45,15 @@ Cenário: {setting}
 {build_visual_style_block(model)}
 {build_adjustment_block(order.get("motivo_ajuste") or "")}
 {build_customer_notes_block(model)}
-REGRA FINAL DE MONTAGEM: gere só a fotografia integrada ao ambiente, sem qualquer texto acrescentado,
-sem tipografia nova, nome, moldura, logotipo avulso, escudo no cenário, marca d'água ou placa.
-As letras e estampas já impressas no tecido, inclusive patrocinadores, devem continuar intactas.
-Não exiba número de jogador na camisa ou no calção. Preserve os pequenos distintivos originais do uniforme.
+FIDELIDADE DO UNIFORME: use a foto enviada como referência exata da estampa da camiseta. Preserve cores,
+faixas, padrões, gola, mangas, escudo do peito, fabricante e todos os patrocinadores visíveis.
+Mantenha a grafia, tipografia, símbolos, proporções, tamanho e posição de cada marca no tecido.
+Não simplifique, remova, substitua ou invente logotipos ou letras. Se algum detalhe estiver pouco legível,
+preserve a aparência da referência sem tentar adivinhar o texto. Deixe a estampa visível e nítida.
+Não exiba número de jogador na camisa ou no calção. Preserve os números que fazem parte das marcas.
+REGRA FINAL DE MONTAGEM: entregue a fotografia completa com o atleta integrado ao ambiente.
+Não acrescente título, nome avulso, moldura, logotipo avulso, escudo no cenário, marca d'água ou placa.
+Essa restrição não se aplica aos textos e marcas já impressos no uniforme.
 Não crie um espaço em branco ou bloco vazio. O fundo deve continuar naturalmente atrás da pessoa.
 """
 

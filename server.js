@@ -15195,7 +15195,7 @@ function criarPedidoHandlerAsync(categoria) {
       : null;
     const initialOrderPatch = {
       ...(cloudExecutor ? { image_executor: cloudExecutor } : {}),
-      ...(clipOrder ? { entrega: playerClip.version, clip_source: "photo_v1" } : {}),
+      ...(clipOrder ? { entrega: playerClip.version } : {}),
       ...(arenaOrder ? { entrega:arenaClip.version, arena_track:require("node:crypto").randomInt(6) } : {}),
       ...((clipOrder || arenaOrder) ? { clip_narration:"pt_br_v1" } : {}),
       ...(planoOrderPatch || {}),

@@ -115,7 +115,7 @@ function create({dir, read, write, status, setStatus}) {
       if(canArena)lastArena=Date.now();
       const canLayer=req.body?.renderer===version;
       const canPhoto=canLayer && !canArena && req.body?.originalPlayer===true;
-      if(canPhoto)lastSeen=Date.now();
+      if(canLayer && !canArena)lastSeen=Date.now();
       let job=claim(canLayer,canArena,canPhoto);
       if(!job && req.body?.wait===true && waiters.size<4) {
         await new Promise(resolve=>{
@@ -131,7 +131,8 @@ function create({dir, read, write, status, setStatus}) {
     app.get(claimPath+"/:key/:asset",auth,admin,leased,wrap(async(req,res)=>{
       const {job,p}=get(req.params.key);
       if(req.params.asset==="arte") return res.type("png").sendFile(path.join(job.base,"resultado_final.png"));
-      if(originalPhoto(p) && ["jogador","escudo-original"].includes(req.params.asset)){
+      if((layered(p) && req.params.asset==="escudo-original") ||
+         (originalPhoto(p) && req.params.asset==="jogador")){
         const player=req.params.asset==="jogador", limit=player?1920:1024;
         const bytes=await sharp(path.join(job.base,player?"mascote.png":"escudo1.png"),{limitInputPixels:60000000})
           .rotate().resize(limit,limit,{fit:"inside",withoutEnlargement:true}).png().toBuffer();

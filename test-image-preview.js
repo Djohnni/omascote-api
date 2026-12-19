@@ -227,8 +227,17 @@ test("Jogador + Escudo only releases a paid video after a protected preview, not
       return fixture && fs.existsSync(path.join(fixture,'modelo.png')) ? fs.readFileSync(path.join(fixture,'modelo.png')) : silhouette;
     }
     calls++;
-    assert.match(form.get("prompt"),/SEM pessoas/);
-    assert.equal(form.getAll("image[]").length,0);
+    const prompt=form.get("prompt");
+    assert.match(prompt,/jogador e o ambiente juntos/);
+    assert.match(prompt,/estampa da camiseta/);
+    assert.match(prompt,/todos os patrocinadores visíveis/);
+    assert.match(prompt,/sombras\s+de contato/);
+    assert.match(prompt,/sem close, sem zoom/);
+    assert.doesNotMatch(prompt,/cenário vazio|SEM pessoas|inseridos em pós-produção/);
+    assert.equal(form.getAll("image[]").length,1);
+    const reference=form.get("image[]");
+    assert.equal(reference.name,"mascote.png");
+    assert(Buffer.from(await reference.arrayBuffer()).equals(fixture?fs.readFileSync(path.join(fixture,'mascote.png')):original));
     return fixture?fs.readFileSync(path.join(fixture,'arte.png')):original;
   };
   t.after(()=>{
@@ -272,12 +281,11 @@ test("Jogador + Escudo only releases a paid video after a protected preview, not
     preview=fs.readFileSync(path.join(fixture,"previa.mp4"));
   }else{
     assert.equal((await post(bot,'/bot/clipes/proximo')).json.job,null);
-    assert.equal((await post(bot,'/bot/clipes/proximo',{renderer:capable.renderer})).json.job,null);
     const next=await post(bot,'/bot/clipes/proximo',capable);
     assert.equal(next.json.job.layered,true);
     const job=next.json.job;
     assert.equal(job.name,'JOA');
-    assert.equal(job.originalPlayer,true);
+    assert.equal(job.originalPlayer,undefined);
     assert.equal(job.narration.kind,'J');
     assert.equal(job.narration.text,'Faz barulho, torcida! Vem aí o atacante... JOA!');
     assert.match(job.narration.withClub,/\{clube\}.*JOA/);
@@ -287,14 +295,13 @@ test("Jogador + Escudo only releases a paid video after a protected preview, not
     const prefix='/bot/clipes/'+job.key;
     assert.equal((await get(bot,prefix+'/arte')).status,409);
     assert.equal((await request(token,'GET',prefix+'/escudo',{headers})).status,403);
-    for(const name of ['jogador','escudo-original']){
-      assert.equal((await request(token,'GET',prefix+'/'+name,{headers})).status,403);
-      assert.equal((await get(bot,prefix+'/'+name)).status,409);
-      const asset=await request(bot,'GET',prefix+'/'+name,{headers});
-      assert.equal(asset.status,200);
-      const expected=name==='jogador'?sharp(original):sharp(original).resize(1024,1024,{fit:'inside',withoutEnlargement:true});
-      assert((await sharp(asset.body).raw().toBuffer()).equals(await expected.raw().toBuffer()));
-    }
+    assert.equal((await request(bot,'GET',prefix+'/jogador',{headers})).status,404);
+    assert.equal((await request(token,'GET',prefix+'/escudo-original',{headers})).status,403);
+    assert.equal((await get(bot,prefix+'/escudo-original')).status,409);
+    const asset=await request(bot,'GET',prefix+'/escudo-original',{headers});
+    assert.equal(asset.status,200);
+    const expected=sharp(original).resize(1024,1024,{fit:'inside',withoutEnlargement:true});
+    assert((await sharp(asset.body).raw().toBuffer()).equals(await expected.raw().toBuffer()));
     const crest=await request(bot,'GET',prefix+'/escudo',{headers});
     assert.equal(crest.status,200);
     assert(await require('./src/orders/player-crest/crest').usable(crest.body));

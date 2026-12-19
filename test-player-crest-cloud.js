@@ -68,6 +68,17 @@ async function layeredOrder(t, generate, initial) {
   return { q, options, calls, base, jobs, failures, dir };
 }
 
+test("O ajuste de um pedido da versão com recorte usa a foto na geração da cena e não sobrepõe o jogador", async t => {
+  const { q, base, jobs, failures, calls } = await layeredOrder(t, (part, n, photo) => part==="escudo" ? shield() : photo);
+  storage.writeOrder(base, {...storage.readOrder(base), clip_source:"photo_v1"});
+  await q.tick();
+  assert.deepEqual(failures, []);
+  assert.deepEqual(calls, {escudo:1,jogador:1});
+  assert.equal(jobs.length,1);
+  assert.equal(jobs[0].clip_source,undefined);
+  assert.equal(storage.readOrder(base).clip_source,undefined);
+});
+
 for (const rejected of ["escudo", "jogador"]) {
   test("429 no " + rejected + " repete só a parte rejeitada após reiniciar", async t => {
     const { q, options, calls, base, jobs, failures } = await layeredOrder(t, (part, n, photo) => {

@@ -41,7 +41,7 @@ async function task(job) {
   try{
     const assets=["arte","escudo"];
     if(job.originalPlayer)assets.push("jogador");
-    if(job.originalPlayer && job.narration?.withClub)assets.push("escudo-original");
+    if(job.layered && job.narration?.withClub)assets.push("escudo-original");
     const sizes=await Promise.all(assets.map(async name=>{
       const response=await api(job.key+"/"+name,job);
       const bytes=Buffer.from(await response.arrayBuffer());

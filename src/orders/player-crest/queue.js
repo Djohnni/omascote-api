@@ -122,6 +122,13 @@ function createQueue({ dir, readOrder, writeOrder, readStatus, writeStatus, auth
     }
     if (!await authorized()) return;
     try {
+      // A retry may still have a paid, background-only image from the previous
+      // release. Only that image needs the original photo for assembly.
+      if (clip.layered(order) && order.clip_source === "photo_v1" && !fs.existsSync(raw)) {
+        order = readOrder(base);
+        delete order.clip_source;
+        writeOrder(base, order);
+      }
       if (!fs.existsSync(raw) || clip.layered(order)) {
         if (job.phase === "submitted" && !fs.existsSync(raw)) throw new Error("openai_resposta_interrompida");
         const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "omascote-image-"));
