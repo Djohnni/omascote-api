@@ -82,15 +82,51 @@ function typography(title,position,colors,mask){
  }
  return {plate,base,hi,lo,yTop,rail,positionWidth};
 }
-function prepareLayers(image,matte,emblem,title,position){
+// Map the matte back into the source aspect ratio. Scale the entire cutout
+// uniformly once, with no face crop, generated lettering or per-frame zoom.
+function playerBox(pixels,player){
+ let left=W,top=H,right=0,bottom=0;
+ for(let y=0;y<H;y++)for(let x=0;x<W;x++){
+   if(pixels[(y*W+x)*4]<108)continue;
+   left=Math.min(x,left);right=Math.max(x,right);top=Math.min(y,top);bottom=Math.max(y,bottom);
+ }
+ if(right<=left || bottom<=top)throw Error("empty player matte");
+ const w=(right-left+1)/W*player.width,h=(bottom-top+1)/H*player.height;
+ const cropped=bottom>=H-10;
+ const scale=Math.min((cropped?914:870)/h,586/w);
+ const width=w*scale,height=h*scale;
+ const cx=clamp(211,width/2+22,W-width/2-22);
+ const floor=cropped?1012:949;
+ const y=floor-height;
+ return {cx,floor,width,cropped,rect:[cx-width/2-left/W*player.width*scale,
+   y-top/H*player.height*scale,player.width*scale,player.height*scale]};
+}
+function prepareLayers(image,matte,emblem,title,position,player){
  const bg=layer(W,H),b=bg.getContext("2d");
  const front=layer(W,H),g=front.getContext('2d');
  g.drawImage(matte,0,0,W,H);
- const mask=g.getImageData(0,0,W,H);
- for(let i=0;i<mask.data.length;i+=4)mask.data[i+3]=mask.data[i];
- g.putImageData(mask,0,0);
- g.globalCompositeOperation="source-in";g.drawImage(image,0,0,W,H);
  b.drawImage(image,0,0,W,H);
+ const box=player?playerBox(g.getImageData(0,0,W,H).data,player):null;
+ const rect=box?.rect||[0,0,W,H];
+ if(box){
+   g.clearRect(0,0,W,H);
+   g.drawImage(matte,...rect);
+   if(!box.cropped){
+     b.save();b.translate(box.cx,box.floor);b.scale(1,.13);
+     const radius=clamp(box.width*.66,108,310);
+     const shadow=b.createRadialGradient(0,0,0,0,0,radius);
+     shadow.addColorStop(0,"#020810cc");shadow.addColorStop(1,"#02081000");
+     b.fillStyle=shadow;b.fillRect(-radius,-radius,2*radius,2*radius);b.restore();
+   }
+ }
+ const mask=g.getImageData(0,0,W,H);
+ for(let i=0;i<mask.data.length;i+=4){
+   const fade=box?.cropped?1-smooth(882,1010,Math.floor(i/(4*W))):1;
+   mask.data[i+3]=mask.data[i]*fade;
+ }
+ g.putImageData(mask,0,0);
+ g.globalCompositeOperation="source-in";g.drawImage(player||image,...rect);
+ g.globalCompositeOperation="source-over";
  const layout=placement(mask.data,emblem.image);
  const text=typography(title,position,emblem.colors,mask.data);
  const shade=layer(W,H),s=shade.getContext('2d');
@@ -234,8 +270,8 @@ function atmosphere(g,x,y,rx,ry,color,a){
  g.fillStyle=z;g.fillRect(-1,-1,2,2);g.restore();
 }
 
-function motion({image,matte,emblem,title,position,gfx,beam,fog,sparks,glow,flare,ember}) {
- const {bg,front,layout,text,shade,smoke}=prepareLayers(image,matte,emblem,title,position);
+function motion({image,matte,player,emblem,title,position,gfx,beam,fog,sparks,glow,flare,ember}) {
+ const {bg,front,layout,text,shade,smoke}=prepareLayers(image,matte,emblem,title,position,player);
  const {base,yTop,rail,plate:letters}=text;
  const energy=chargeName(text,flare);
  const {cx,cy,bw,bh}=layout;
@@ -313,4 +349,4 @@ function motion({image,matte,emblem,title,position,gfx,beam,fog,sparks,glow,flar
  };
 }
 
-module.exports={motion,placement,typography};
+module.exports={motion,placement,typography,playerBox};

@@ -91,8 +91,22 @@ def mix(wav, bed, dest):
 def prepare(folder):
     request = json.loads((folder/"voice.json").read_text(encoding="utf8"))
     kind, text = request["kind"], request["text"]
-    if kind not in PROFILE or not isinstance(text,str) or not 1 <= len(text) <= 140:
+    if kind not in PROFILE or not isinstance(text,str) or len(text) > 140:
         raise ValueError("script")
+    template = request.get("withClub")
+    named = False
+    if isinstance(template,str) and template.count("{clube}")==1 and kind in ("J","M","E"):
+        try:
+            from crest_name import read_club
+            badge = "escudo-original.png" if kind=="J" else "escudo1.png"
+            club = read_club(folder/badge)
+            line = template.replace("{clube}", club)
+            if club and len(line)<=121:
+                text, named = line, True
+        except Exception:
+            pass  # The player-only script still works if recognition is unavailable.
+    if not text:
+        return {"source":"recorded","club":False}
     dest = folder/"voice.m4a"
     # One mix per clip ticket and script, even if upload is retried. No names in paths or logs.
     cache = Path(os.environ.get("LOCALAPPDATA",str(Path.home()))) / "OMascote" / "voice-cache"
@@ -107,7 +121,7 @@ def prepare(folder):
             pass
     if cached.is_file() and cached.stat().st_size>8000:
         shutil.copyfile(cached,dest)
-        return {"source":"cache"}
+        return {"source":"cache","club":named}
     wav = folder/"speech.wav"
     usage = synthesize(kind, text, wav)
     mix(wav, ASSETS/(kind+".wav"), dest)
@@ -117,7 +131,7 @@ def prepare(folder):
         temp.replace(cached)
     except OSError:
         pass
-    return {"source":"google",**usage}
+    return {"source":"google","club":named,**usage}
 
 
 if __name__ == "__main__":

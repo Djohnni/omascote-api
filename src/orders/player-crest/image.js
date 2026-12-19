@@ -44,10 +44,13 @@ async function prepare(base, order, scratch) {
       form.crest = await crest.prepare(bytes, form.clipOrder);
       const pixels=await sharp(bytes,{limitInputPixels:60000000}).resize(64,64,{fit:"inside"}).toColourspace("srgb").ensureAlpha().raw().toBuffer();
       const colors=require("../../../pc-jogador/palette.cjs").palette(pixels);
-      prompt+="\nUse luzes com as cores "+colors.main+" e "+colors.accent+" no ambiente, sem modificar o uniforme.";
+      prompt+="\nUse luzes com as cores "+colors.main+" e "+colors.accent+" no ambiente.";
       form.set("prompt",prompt);
       continue;
     }
+    // A clean stadium plate is generated without the player's photo. The PC
+    // composites the original pixels, so the image model cannot redraw sponsors.
+    if(layered(order) && order.clip_source==="photo_v1" && field==="mascote")continue;
     form.append("image[]", source.slice(0, source.size, mime[format]), field + "." + format);
   }
   return form;

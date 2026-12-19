@@ -8,10 +8,11 @@ const sharp = require("sharp");
 const crest = require("./crest");
 
 const arena = require("../catalog/arena");
-const {narration} = require("../catalog/narration");
+const {voiceJob} = require("../catalog/narration");
 const version = "player_crest_clip_v2";
 const legacyVersion = "player_crest_clip_v1";
 const layered = p => p?.categoria === "jogador_escudo" && p.entrega === version;
+const originalPhoto = p => layered(p) && p.clip_source === "photo_v1";
 const isClip = p => arena.owns(p) || layered(p) || (p?.categoria === "jogador_escudo" && p.entrega === legacyVersion);
 const video = "resultado_video.mp4", sample = "previa_video.mp4";
 const revision = p => p?.ajuste_solicitado_em || "original";
@@ -76,7 +77,7 @@ function create({dir, read, write, status, setStatus}) {
     }
     return {job,p};
   }
-  function claim(canLayer,canArena){
+  function claim(canLayer,canArena,canPhoto){
     if (!fs.existsSync(dir)) return;
     const jobs = fs.readdirSync(dir).filter(f=>f.endsWith(".json")).map(f=>f.slice(0,-5))
       .filter(key=>(leases.get(key)?.until||0)<Date.now())
@@ -84,12 +85,14 @@ function create({dir, read, write, status, setStatus}) {
     for(const key of jobs){
       const current = get(key);
       if (!current || arena.owns(current.p)!==canArena || current.job.retryAt > Date.now() || (layered(current.p) && !canLayer)) continue;
+      if(originalPhoto(current.p) && !canPhoto)continue;
       const lease = randomUUID();
       leases.set(key,{lease,until:Date.now()+(canArena?330000:120000)});
       const position=String(current.p.fields?.player_position || current.p.fields?.players?.[0]?.posicao || "")
         .replace(/[\p{N}\p{C}#]+/gu," ").trim().slice(0,50);
       return {key,lease,orderId:path.basename(current.job.base),name:info(current.p),
-        ...(current.p.clip_narration==="pt_br_v1" && (canArena || layered(current.p)) ? {narration:narration(current.p)} : {}),
+        ...(current.p.clip_narration==="pt_br_v1" && (canArena || layered(current.p)) ? {narration:voiceJob(current.p)} : {}),
+        ...(originalPhoto(current.p) ? {originalPlayer:true} : {}),
         ...(canArena ? arena.job(current.p) : {}),
         ...(layered(current.p) ? {layered:true,position} : {}),queued_ms:Date.now()-current.job.since};
     }
@@ -111,8 +114,9 @@ function create({dir, read, write, status, setStatus}) {
       if(canArena && req.body?.renderer!==arena.version)return res.sendStatus(400);
       if(canArena)lastArena=Date.now();
       const canLayer=req.body?.renderer===version;
-      if(canLayer)lastSeen=Date.now();
-      let job=claim(canLayer,canArena);
+      const canPhoto=canLayer && !canArena && req.body?.originalPlayer===true;
+      if(canPhoto)lastSeen=Date.now();
+      let job=claim(canLayer,canArena,canPhoto);
       if(!job && req.body?.wait===true && waiters.size<4) {
         await new Promise(resolve=>{
           const done=()=>{clearTimeout(timer); waiters.delete(done);res.off("close",done);resolve();};
@@ -120,13 +124,19 @@ function create({dir, read, write, status, setStatus}) {
           waiters.add(done);res.once("close",done);
         });
         if(res.destroyed) return;
-        job=claim(canLayer,canArena);
+        job=claim(canLayer,canArena,canPhoto);
       }
       res.json({ok:true,job:job||null,...(canArena?{renderer:arena.version}: {})});
     }));
     app.get(claimPath+"/:key/:asset",auth,admin,leased,wrap(async(req,res)=>{
       const {job,p}=get(req.params.key);
       if(req.params.asset==="arte") return res.type("png").sendFile(path.join(job.base,"resultado_final.png"));
+      if(originalPhoto(p) && ["jogador","escudo-original"].includes(req.params.asset)){
+        const player=req.params.asset==="jogador", limit=player?1920:1024;
+        const bytes=await sharp(path.join(job.base,player?"mascote.png":"escudo1.png"),{limitInputPixels:60000000})
+          .rotate().resize(limit,limit,{fit:"inside",withoutEnlargement:true}).png().toBuffer();
+        return res.type("png").send(bytes);
+      }
       const second=arena.owns(p) && p.categoria==="proximo_jogo" && req.params.asset==="escudo2";
       if(req.params.asset!=="escudo" && !second)return res.sendStatus(404);
       if(layered(p) && p.clip_crest_key) {
@@ -167,6 +177,7 @@ function create({dir, read, write, status, setStatus}) {
         const meta=await sharp(cover,{limitInputPixels:1200000}).metadata().catch(()=>null);
         if(meta?.format!=="jpeg" || meta.width!==720 || meta.height!==1280)return res.sendStatus(422);
         const protectedCover=await require("../image-preview").protectedJpeg(cover);
+        if(originalPhoto(p))files.push(["resultado_final.png",await sharp(cover).png().toBuffer()]);
         if(leases.get(key)?.lease!==req.get("X-Clip-Lease") || !get(key))return res.sendStatus(409);
         files.push(["preview_ia4tube.jpg",protectedCover]);
       }

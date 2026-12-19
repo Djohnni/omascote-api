@@ -43,9 +43,9 @@ async function prepare(job,folder,python,local) {
   const assetDir=path.join(__dirname,"voice-assets"), generic=path.join(assetDir,n.kind+".m4a");
   const start=Date.now();
   let report={source:"recorded"};
-  if(n.text && (!local || process.env.CLIP_TEST_TTS==="google")) {
+  if((n.text || n.withClub) && (!local || process.env.CLIP_TEST_TTS==="google")) {
     try {
-      fs.writeFileSync(path.join(folder,"voice.json"),JSON.stringify({kind:n.kind,text:n.text,key:job.key}));
+      fs.writeFileSync(path.join(folder,"voice.json"),JSON.stringify({kind:n.kind,text:n.text,withClub:n.withClub,key:job.key}));
       const {stdout}=await run(python,["-B",path.join(__dirname,"narrate.py"),folder],{...options,timeout:20000,cwd:folder});
       report=JSON.parse(stdout);
     } catch(e) {

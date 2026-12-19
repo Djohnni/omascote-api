@@ -372,11 +372,12 @@ async function main(){
  const emblem=prepareEmblem(await loadImage(crestFile));
  colors=emblem.colors;
  prep();prepArt();
- const [maskFile,coverFile,position]=process.argv.slice(7);
+ const [maskFile,coverFile,position,playerFile]=process.argv.slice(7);
  let draw=render;
  if(maskFile){
    const matte=await loadImage(maskFile);
-   draw=require("./motion.cjs").motion({image,matte,emblem,title,position,gfx,beam,fog,sparks,glow,flare,ember});
+   const player=playerFile?await loadImage(playerFile):null;
+   draw=require("./motion.cjs").motion({image,matte,player,emblem,title,position,gfx,beam,fog,sparks,glow,flare,ember});
  }else paintIntro=intro(emblem,title||"EM DESTAQUE",{glow,fog,glitter,flare,beam});
  const ff=program=>program+(process.platform==="win32"?".exe":"");
  // Stable for re-renders of the same art, varied between new orders.

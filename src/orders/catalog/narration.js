@@ -39,10 +39,14 @@ function name(value, max=36) {
 const positions = new Map([
   ["atacante","o atacante"], ["goleiro","o goleiro"], ["zagueiro","o zagueiro"], ["meia","o meia"],
   ["defensor","o defensor"], ["volante","o volante"], ["lateral","o lateral"], ["centroavante","o centroavante"],
-  ["goleira","a goleira"], ["zagueira","a zagueira"], ["ponta","o ponta"], ["camisa dez","o camisa dez"]
+  ["goleira","a goleira"], ["zagueira","a zagueira"], ["ponta","o ponta"], ["fixo","o fixo"], ["pivô","o pivô"],
+  ["ala","o ala"], ["fixa","a fixa"]
 ]);
-function narration(order) {
-  const f=order.fields||{}, team=name(f.team_name || f.club_name || f.nome_time);
+function club(f) {
+  return name(f.team_name || f.club_name || f.nome_time);
+}
+function narration(order, readBadge=false) {
+  const f=order.fields||{}, team=club(f);
   switch(order.categoria) {
     case "jogador_escudo": {
       const raw=f.player_name||f.players?.[0]?.nome||order.data;
@@ -50,7 +54,8 @@ function narration(order) {
       if (!player) return {kind:"J",text:""};
       const position=positions.get(String(f.player_position||f.players?.[0]?.posicao||"").trim().toLowerCase());
       const intro=team && (team.length+player.length<=45) ? "Torcida do "+team+", faz barulho! Com vocês" : "Faz barulho, torcida! Vem aí";
-      return {kind:"J",text:intro+(position?" "+position:"")+"... "+player+"!"};
+      const call=(position?" "+position:"")+"... "+player+"!";
+      return {kind:"J",text:intro+call,...(readBadge && !team ? {withClub:"Faz barulho, {clube}! Com vocês"+call} : {})};
     }
     case "mascote_uniforme": {
       const wolf=/\b(lobo|loba|lobos|lobas)\b/i.test(String(f.mascot_animal||"").slice(0,160));
@@ -74,4 +79,15 @@ function narration(order) {
     default:return null;
   }
 }
-module.exports={narration,schedule};
+// The PC reads only the crest, never the player's shirt. The server supplies
+// both scripts so a missing or ambiguous name keeps the original spoken line.
+function voiceJob(order) {
+  const script=narration(order,true);
+  if (!script || club(order.fields||{}) || script.kind==="P" || script.kind==="J") return script;
+  if (script.kind==="M") {
+    return {...script,withClub:script.text ? "A lua subiu. A alcateia tá pronta. Faz barulho, {clube}!" :
+      "A torcida tá de pé! É a força de quem veste essa camisa... {clube}!"};
+  }
+  return {...script,withClub:"No peito de quem joga, no coração de quem torce... {clube}!"};
+}
+module.exports={narration,schedule,voiceJob};

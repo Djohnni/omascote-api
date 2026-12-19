@@ -39,7 +39,10 @@ async function task(job) {
   let step="download";
   let voice;
   try{
-    const sizes=await Promise.all(["arte","escudo"].map(async name=>{
+    const assets=["arte","escudo"];
+    if(job.originalPlayer)assets.push("jogador");
+    if(job.originalPlayer && job.narration?.withClub)assets.push("escudo-original");
+    const sizes=await Promise.all(assets.map(async name=>{
       const response=await api(job.key+"/"+name,job);
       const bytes=Buffer.from(await response.arrayBuffer());
       fs.writeFileSync(file(name+".png"),bytes);
@@ -51,10 +54,12 @@ async function task(job) {
     let maskMs=0;
     if(job.layered){
       step="mask";
-      await run(python,["-B",path.join(__dirname,"segment.py"),file("arte.png"),file("mask.png"),modelDir],
+      const photo=job.originalPlayer?file("jogador.png"):file("arte.png");
+      await run(python,["-B",path.join(__dirname,"segment.py"),photo,file("mask.png"),modelDir],
         {windowsHide:true,cwd:tmp,timeout:35000});
       maskMs=Date.now()-inputReady;
       args.push(file("mask.png"),file("cover.jpg"),job.position||"");
+      if(job.originalPlayer)args.push(photo);
     }
     step="render";
     const opts={windowsHide:true,cwd:tmp,timeout:58000};
@@ -96,7 +101,7 @@ async function main(){
   let failures=0,count=0;
   for(;;) {
     try{
-      const res=await api("proximo",null,JSON.stringify({wait:true,renderer:supportsLayers()?"player_crest_clip_v2":"player_crest_clip_v1"}));
+      const res=await api("proximo",null,JSON.stringify({wait:true,originalPlayer:true,renderer:supportsLayers()?"player_crest_clip_v2":"player_crest_clip_v1"}));
       const {job}=await res.json();
       if(failures || count%20===0)log("online",{layers:supportsLayers()});
       count++;failures=0;

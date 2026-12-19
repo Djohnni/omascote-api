@@ -1,7 +1,7 @@
 "use strict";
 const test=require("node:test");
 const assert=require("node:assert/strict");
-const {narration,schedule}=require("./narration");
+const {narration,schedule,voiceJob}=require("./narration");
 const script=(categoria,fields)=>narration({categoria,fields,nome:"Comprador",cliente:"Dono",notes:"Nome da conta"});
 
 test("A player without a club still gets a personal introduction",()=>{
@@ -19,6 +19,18 @@ test("Scripts avoid contact data, unknown roles and unrelated input",()=>{
   }
   assert.equal(script("jogador_escudo",{player_name:"Rômulo",player_position:"zap 111111111"}).text,"Faz barulho, torcida! Vem aí... Rômulo!");
   assert.equal(script("resultado",{}),null);
+});
+
+test("The badge script is optional, with no guessing from the account or number",()=>{
+  const order={categoria:"jogador_escudo",nome_time:"Comprador",fields:{player_name:"Marcelinho",player_position:"Fixo"}};
+  assert.equal(voiceJob(order).withClub.replace("{clube}","Los Hermanos"),
+    "Faz barulho, Los Hermanos! Com vocês o fixo... Marcelinho!");
+  assert.equal(voiceJob(order).text,"Faz barulho, torcida! Vem aí o fixo... Marcelinho!");
+  order.fields.club_name="Time Azul";
+  assert.equal(voiceJob(order).withClub,undefined);
+  assert.match(voiceJob(order).text,/Time Azul/);
+  assert.match(voiceJob({categoria:"mascote_uniforme",fields:{mascot_animal:"Lobo"}}).withClub,/alcateia.*\{clube\}/);
+  assert.equal(voiceJob({categoria:"proximo_jogo"}).withClub,undefined);
 });
 
 test("Mascot and crest do not invent team names",()=>{

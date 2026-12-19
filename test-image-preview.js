@@ -227,9 +227,8 @@ test("Jogador + Escudo only releases a paid video after a protected preview, not
       return fixture && fs.existsSync(path.join(fixture,'modelo.png')) ? fs.readFileSync(path.join(fixture,'modelo.png')) : silhouette;
     }
     calls++;
-    assert(form.get("prompt").includes("sem close"));
-    assert.equal(form.getAll("image[]").length,1);
-    assert.match(form.get("prompt"),/escudo no cenário/);
+    assert.match(form.get("prompt"),/SEM pessoas/);
+    assert.equal(form.getAll("image[]").length,0);
     return fixture?fs.readFileSync(path.join(fixture,'arte.png')):original;
   };
   t.after(()=>{
@@ -246,7 +245,7 @@ test("Jogador + Escudo only releases a paid video after a protected preview, not
       data:fixture?fs.readFileSync(path.join(fixture,field+'.png')):original}))}});
   assert.equal((await post(token,'/bot/clipes/proximo')).status,403);
   assert.equal((await create()).status,503);
-  const capable={renderer:"player_crest_clip_v2"};
+  const capable={renderer:"player_crest_clip_v2",originalPlayer:true};
   assert.equal((await post(bot,'/bot/clipes/proximo')).status,200);
   assert.equal((await create()).status,503);
   assert.equal((await post(bot,'/bot/clipes/proximo',capable)).status,200);
@@ -273,17 +272,29 @@ test("Jogador + Escudo only releases a paid video after a protected preview, not
     preview=fs.readFileSync(path.join(fixture,"previa.mp4"));
   }else{
     assert.equal((await post(bot,'/bot/clipes/proximo')).json.job,null);
+    assert.equal((await post(bot,'/bot/clipes/proximo',{renderer:capable.renderer})).json.job,null);
     const next=await post(bot,'/bot/clipes/proximo',capable);
     assert.equal(next.json.job.layered,true);
     const job=next.json.job;
     assert.equal(job.name,'JOA');
-    assert.deepEqual(job.narration,{kind:'J',text:'Faz barulho, torcida! Vem aí o atacante... JOA!'});
+    assert.equal(job.originalPlayer,true);
+    assert.equal(job.narration.kind,'J');
+    assert.equal(job.narration.text,'Faz barulho, torcida! Vem aí o atacante... JOA!');
+    assert.match(job.narration.withClub,/\{clube\}.*JOA/);
     assert.equal(job.orderId,response.json.pedido_id);
     assert.equal((await post(bot,'/bot/clipes/proximo')).json.job,null);
     const headers={'X-Clip-Lease':job.lease,'X-Clip-Audio':'voice'};
     const prefix='/bot/clipes/'+job.key;
     assert.equal((await get(bot,prefix+'/arte')).status,409);
     assert.equal((await request(token,'GET',prefix+'/escudo',{headers})).status,403);
+    for(const name of ['jogador','escudo-original']){
+      assert.equal((await request(token,'GET',prefix+'/'+name,{headers})).status,403);
+      assert.equal((await get(bot,prefix+'/'+name)).status,409);
+      const asset=await request(bot,'GET',prefix+'/'+name,{headers});
+      assert.equal(asset.status,200);
+      const expected=name==='jogador'?sharp(original):sharp(original).resize(1024,1024,{fit:'inside',withoutEnlargement:true});
+      assert((await sharp(asset.body).raw().toBuffer()).equals(await expected.raw().toBuffer()));
+    }
     const crest=await request(bot,'GET',prefix+'/escudo',{headers});
     assert.equal(crest.status,200);
     assert(await require('./src/orders/player-crest/crest').usable(crest.body));
@@ -373,7 +384,9 @@ test("Catálogo 10 s: prévia protegida, fila independente e MP4 só depois do P
   }else{
     const {job}=(await post(bot,pathNext,capability)).json;
     assert.equal(job.arena,'E');assert(job.track>=0&&job.track<6);
-    assert.deepEqual(job.narration,{kind:'E',text:''});
+    assert.equal(job.narration.kind,'E');
+    assert.equal(job.narration.text,'');
+    assert.match(job.narration.withClub,/\{clube\}/);
     const prefix='/bot/clipes/'+job.key,headers={'X-Clip-Lease':job.lease,'X-Clip-Audio':'voice'};
     const mp4=n=>Buffer.concat([Buffer.from('\0\0\0 ftypisommoovmdat'),Buffer.alloc(n,n%251)]);
     video=mp4(8192);preview=mp4(5000);

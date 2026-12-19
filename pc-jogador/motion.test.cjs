@@ -2,10 +2,23 @@
 const {test}=require("node:test");
 const assert=require("node:assert/strict");
 const {createCanvas}=require("@napi-rs/canvas");
-const {placement,typography}=require("./motion.cjs");
+const {placement,typography,playerBox}=require("./motion.cjs");
 const {stadiumSmoke,chargeName}=require("./effects.cjs");
 const {palette}=require("./palette.cjs");
 const {isClip,layered}=require("../src/orders/player-crest/clip.js");
+
+test("O recorte preserva as proporções da foto e mantém toda a estampa no quadro",()=>{
+ const c=createCanvas(720,1280).getContext("2d");
+ c.fillStyle="white";
+ c.fillRect(88,45,535,1150);
+ const pixels=c.getImageData(0,0,720,1280).data;
+ for(const [width,height] of [[1080,1440],[600,600],[1300,720],[480,1280]]){
+   const {rect:[x,y,w,h]}=playerBox(pixels,{width,height});
+   assert(Math.abs(w/h-width/height)<1e-6);
+   assert(x+88*w/720>0 && x+623*w/720<720);
+   assert(y+45*h/1280>=70 && y+1195*h/1280<960);
+ }
+});
 
 test("Preserva os clipes antigos e separa a nova entrega da entrega de fotos",()=>{
  const old={categoria:"jogador_escudo",entrega:"player_crest_clip_v1"};

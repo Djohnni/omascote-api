@@ -27,7 +27,21 @@ def motion_plate(order, model, fields, other_sport):
             "Estádio lotado à noite, atmosfera cinematográfica, refletores no alto, arquibancada "
             "suavemente desfocada, luz recortando o ombro e gramado visível embaixo."
         )
-        setting = setting.replace("jogador e escudo", "jogador")
+        if order.get("clip_source") == "photo_v1":
+            setting = setting.replace("jogador e escudo como foco principal, ", "")
+        else:
+            setting = setting.replace("jogador e escudo", "jogador")
+    if order.get("clip_source") == "photo_v1":
+        return f"""Fotografia esportiva vertical 9:16 de um cenário vazio para composição em camadas.
+Ambiente de {sport}: {setting}
+Somente o local de jogo. SEM pessoas, jogadores, mascotes, silhuetas, troféus, escudos,
+letras, números, placas, publicidade ou marca d'água. Não desenhe uniforme ou personagem.
+Câmera na altura do tórax, perspectiva frontal ampla. Mantenha a superfície de jogo
+da linha de horizonte até o rodapé. Iluminação de estádio com refletores nos cantos,
+feixes de luz atravessando leve névoa, profundidade de campo, contraste fotográfico realista.
+Os pés do atleta serão inseridos em pós-produção a 30% da largura e 74% da altura.
+Deixe essa área desimpedida, com chão visível. Fundo suave no alto à direita para
+receber a marca na montagem. Rodapé mais escuro, sem moldura ou faixa gráfica."""
     return f"""Produza uma fotografia esportiva vertical 9:16 de alto nível editorial para a base de um vídeo.
 Use apenas a pessoa real da foto de referência, UMA única vez. Preserve rigorosamente rosto, idade,
 expressão, pele, cabelo, pose, mãos, uniforme e patrocinadores. Preserve a identidade e o ângulo da câmera.
@@ -42,7 +56,8 @@ Cenário: {setting}
 {build_adjustment_block(order.get("motivo_ajuste") or "")}
 {build_customer_notes_block(model)}
 REGRA FINAL DE MONTAGEM: gere só a fotografia integrada ao ambiente, sem qualquer texto acrescentado,
-sem tipografia, letras, nome, moldura, logotipo avulso, escudo no cenário, marca d'água ou placa.
+sem tipografia nova, nome, moldura, logotipo avulso, escudo no cenário, marca d'água ou placa.
+As letras e estampas já impressas no tecido, inclusive patrocinadores, devem continuar intactas.
 Não exiba número de jogador na camisa ou no calção. Preserve os pequenos distintivos originais do uniforme.
 Não crie um espaço em branco ou bloco vazio. O fundo deve continuar naturalmente atrás da pessoa.
 """
