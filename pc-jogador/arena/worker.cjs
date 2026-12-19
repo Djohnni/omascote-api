@@ -3,6 +3,7 @@
 const fs=require("node:fs"),path=require("node:path"),os=require("node:os");
 const {execFile}=require("node:child_process");
 const run=require("node:util").promisify(execFile);
+const speech=require("../speech.cjs");
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const production="https://api.omascote.com.br";
 const root=process.env.CLIP_TEST_URL||production;
@@ -21,6 +22,7 @@ function log(event, data={}) {
 async function api(endpoint,job,body) {
   const headers={Authorization:"Bearer "+token()};
   if(job)headers["X-Clip-Lease"]=job.lease;
+  if(job?.narrated && endpoint.endsWith("/pronto"))headers["X-Clip-Audio"]="voice";
   if(body && typeof body==="string")headers["Content-Type"]="application/json";
   const res=await fetch(root+"/bot/clipes/"+endpoint,{method:body?"POST":"GET",headers,body,
     redirect:"error",signal:AbortSignal.timeout(40000)});
@@ -33,6 +35,7 @@ async function task(job) {
   const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"omascote-arena-"));
   const file=n=>path.join(tmp,n);
   let step="download";
+  let voice;
   try{
     if(!['M','P1','P2','P3','P4','E'].includes(job.arena) || !Number.isInteger(job.track) || job.track<0 || job.track>5)throw Error('job');
     const assets=job.arena.startsWith('P')?['arte','escudo','escudo2']:['arte','escudo'];
@@ -43,6 +46,7 @@ async function task(job) {
       return bytes.length;
     }));
     const inputReady=Date.now();
+    voice=speech.prepare(job,tmp,python,local);
     const args=[path.join(__dirname,"render.cjs"),tmp,job.arena,String(job.track)];
     step="layers";
     await run(python,["-B",path.join(__dirname,"layers.py"),tmp,job.arena],{windowsHide:true,cwd:tmp,timeout:60000});
@@ -56,6 +60,9 @@ async function task(job) {
       result=await run(process.execPath,args,{...opts,env:{...process.env,PLAYER_CLIP_CPU:"1"}});
     }
     const metrics=JSON.parse(result.stdout.trim());
+    job.narrated=await speech.finish(tmp,voice,log);
+    metrics.final=fs.statSync(file("clip.mp4")).size;
+    metrics.preview=fs.statSync(file("previa.mp4")).size;
     step="upload";
     const rendered=Date.now(),form=new FormData();
     for(const [name,filename] of [["final","clip.mp4"],["previa","previa.mp4"]]){
@@ -76,6 +83,7 @@ async function task(job) {
     await api(job.key+"/falha",job,"{}").catch(()=>{});
     if(local) throw e;
   }finally{
+    await voice?.catch(()=>{});
     fs.rmSync(tmp,{recursive:true,force:true,maxRetries:3});
   }
 }

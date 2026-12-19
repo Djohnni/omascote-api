@@ -8,6 +8,7 @@ const sharp = require("sharp");
 const crest = require("./crest");
 
 const arena = require("../catalog/arena");
+const {narration} = require("../catalog/narration");
 const version = "player_crest_clip_v2";
 const legacyVersion = "player_crest_clip_v1";
 const layered = p => p?.categoria === "jogador_escudo" && p.entrega === version;
@@ -88,6 +89,7 @@ function create({dir, read, write, status, setStatus}) {
       const position=String(current.p.fields?.player_position || current.p.fields?.players?.[0]?.posicao || "")
         .replace(/[\p{N}\p{C}#]+/gu," ").trim().slice(0,50);
       return {key,lease,orderId:path.basename(current.job.base),name:info(current.p),
+        ...(current.p.clip_narration==="pt_br_v1" && (canArena || layered(current.p)) ? {narration:narration(current.p)} : {}),
         ...(canArena ? arena.job(current.p) : {}),
         ...(layered(current.p) ? {layered:true,position} : {}),queued_ms:Date.now()-current.job.since};
     }
@@ -174,7 +176,8 @@ function create({dir, read, write, status, setStatus}) {
         fs.renameSync(dest+".tmp",dest);
       }
       const at=new Date().toISOString();
-      const patch={...p,...(layered(p)?{clip_seconds:movieSeconds(final)===10?10:8}:{}),status:"pronto",clip_revision:job.rev,resultado_enviado_em:at,
+      const patch={...p,...(p.clip_narration==="pt_br_v1" ? {clip_audio:req.get("X-Clip-Audio")==="voice"?"voice":"music"}:{}),
+        ...(layered(p)?{clip_seconds:movieSeconds(final)===10?10:8}:{}),status:"pronto",clip_revision:job.rev,resultado_enviado_em:at,
         aprovado_cliente:false,baixado_cliente:false};
       write(job.base,patch);
       setStatus(job.base,"pronto");

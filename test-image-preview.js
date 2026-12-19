@@ -9,6 +9,20 @@ const sharp = require("sharp");
 const jwt = require("jsonwebtoken");
 const { injectRequest } = require("./test-support/inject-request");
 
+function verifyClipAudio(folder) {
+  const run = require('node:child_process').execFileSync;
+  const info = ['clip.mp4','previa.mp4'].map((file,index)=>{
+    const filename=path.join(folder,file);
+    const {streams,format}=JSON.parse(run('ffprobe',['-v','error','-show_streams','-show_format','-of','json',filename],{windowsHide:true}));
+    assert.equal(streams.filter(s=>s.codec_type==='video').length,1);
+    assert.equal(streams.find(s=>s.codec_type==='video').width,index?324:720);
+    assert.equal(streams.filter(s=>s.codec_name==='aac').length,1);
+    assert.match(format.tags.comment,/https:\/\//);
+    return run('ffmpeg',['-v','error','-i',filename,'-map','0:a:0','-c','copy','-f','hash','-'],{windowsHide:true,encoding:'utf8'});
+  });
+  assert.equal(info[0],info[1]);
+}
+
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "preview-checkout-"));
 Object.assign(process.env, { NODE_ENV: "test", OMASCOTE_DATA_DIR: dir, JWT_SECRET: "local-preview-test-secret-only",
   BOT_ADMIN_WHATSAPP: "11990000011", MP_ACCESS_TOKEN: "TEST-LOCAL-PREVIEW",
@@ -263,9 +277,10 @@ test("Jogador + Escudo only releases a paid video after a protected preview, not
     assert.equal(next.json.job.layered,true);
     const job=next.json.job;
     assert.equal(job.name,'JOA');
+    assert.deepEqual(job.narration,{kind:'J',text:'Faz barulho, torcida! Vem aí o atacante... JOA!'});
     assert.equal(job.orderId,response.json.pedido_id);
     assert.equal((await post(bot,'/bot/clipes/proximo')).json.job,null);
-    const headers={'X-Clip-Lease':job.lease};
+    const headers={'X-Clip-Lease':job.lease,'X-Clip-Audio':'voice'};
     const prefix='/bot/clipes/'+job.key;
     assert.equal((await get(bot,prefix+'/arte')).status,409);
     assert.equal((await request(token,'GET',prefix+'/escudo',{headers})).status,403);
@@ -285,6 +300,8 @@ test("Jogador + Escudo only releases a paid video after a protected preview, not
     assert.equal((await done()).status,409);
   }
   const order=await history();
+  if(fixture)verifyClipAudio(fixture);
+  assert.equal(order.narracao_ia,true);
   assert.equal(order.video_pronto,true);
   assert.equal(order.pagamento_pendente,true);
   const link=new URL(order.imagem_url);
@@ -356,7 +373,8 @@ test("Catálogo 10 s: prévia protegida, fila independente e MP4 só depois do P
   }else{
     const {job}=(await post(bot,pathNext,capability)).json;
     assert.equal(job.arena,'E');assert(job.track>=0&&job.track<6);
-    const prefix='/bot/clipes/'+job.key,headers={'X-Clip-Lease':job.lease};
+    assert.deepEqual(job.narration,{kind:'E',text:''});
+    const prefix='/bot/clipes/'+job.key,headers={'X-Clip-Lease':job.lease,'X-Clip-Audio':'voice'};
     const mp4=n=>Buffer.concat([Buffer.from('\0\0\0 ftypisommoovmdat'),Buffer.alloc(n,n%251)]);
     video=mp4(8192);preview=mp4(5000);
     const cover=await sharp(original).resize(720,1280).jpeg().toBuffer();
@@ -369,6 +387,8 @@ test("Catálogo 10 s: prévia protegida, fila independente e MP4 só depois do P
   }
   assert.equal((await history()).video_duration_seconds,10);
   const order=await history();
+  if(fixture)verifyClipAudio(fixture);
+  assert.equal(order.narracao_ia,true);
   assert.equal(order.video_pronto,true);
   assert.equal(order.pagamento_pendente,true);
   const link=new URL(order.imagem_url);

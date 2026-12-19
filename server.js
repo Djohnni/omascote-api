@@ -15197,6 +15197,7 @@ function criarPedidoHandlerAsync(categoria) {
       ...(cloudExecutor ? { image_executor: cloudExecutor } : {}),
       ...(clipOrder ? { entrega: playerClip.version } : {}),
       ...(arenaOrder ? { entrega:arenaClip.version, arena_track:require("node:crypto").randomInt(6) } : {}),
+      ...((clipOrder || arenaOrder) ? { clip_narration:"pt_br_v1" } : {}),
       ...(planoOrderPatch || {}),
       ...(cobertoPeloBonusTestador ? buildTesterBonusCoveredOrderPatch({
         customerKey: testerCustomerKey, reservation: testerBonusReservation, value: custoPedido
@@ -16063,6 +16064,7 @@ app.get("/meus-pedidos", auth, (req, res) => {
         : null,
       imagem_pronta: imagemPronta,
       ...(playerClip.isClip(item.pedido) ? {somente_video:true,video_duration_seconds:videoDurationSeconds(item.pedido)} : {}),
+      ...(playerClip.delivered(item.pedido) && item.pedido.clip_audio === "voice" ? {narracao_ia:true} : {}),
       video_pronto: videoPronto,
       video_generation: videoVisivel
         ? item.pedido.video_generation || null
@@ -17022,6 +17024,7 @@ app.get("/pedidos/:id/info", auth, (req, res) => {
     categoria: pedido.categoria || "",
     imagem_pronta,
     ...(playerClip.isClip(pedido) ? {somente_video:true,video_duration_seconds:videoDurationSeconds(pedido)} : {}),
+    ...(playerClip.delivered(pedido) && pedido.clip_audio === "voice" ? {narracao_ia:true} : {}),
     video_pronto,
     video_generation: videoVisivel
       ? pedido.video_generation || null

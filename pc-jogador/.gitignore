@@ -1,2 +1,4 @@
 /person.onnx
 /atividade.log*
+/voice-assets/
+__pycache__/
