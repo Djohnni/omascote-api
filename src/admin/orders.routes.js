@@ -4,6 +4,7 @@ const express = require("express");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const sharp = require("sharp");
+const { videoConversion } = require("./video-conversion");
 const playerClip = require("../orders/player-crest/clip");
 
 const clean = (value, limit = 180) => String(value ?? "").trim().slice(0, limit);
@@ -90,7 +91,7 @@ function filters(query, now) {
   return { from, to, start, end, status, billing, videoReady: query.video === "pronto", search: fold(query.busca), category: clean(query.produto, 80), page, limit };
 }
 
-function createAdminOrdersRouter({ auth, isAdmin, ordersDir, readCustomers, resolveOrderBase, productName, now = () => new Date() }) {
+function createAdminOrdersRouter({ auth, isAdmin, ordersDir, analyticsDir, isTestAccount = () => false, readCustomers, resolveOrderBase, productName, now = () => new Date() }) {
   const router = express.Router();
   const orderLocations = new Map();
   router.use((req, res, next) => {
@@ -102,15 +103,20 @@ function createAdminOrdersRouter({ auth, isAdmin, ordersDir, readCustomers, reso
     next();
   });
 
-  router.get("/", async (req, res) => {
+  router.get(["/", "/conversao"], async (req, res) => {
+    const conversion = /^\/conversao\/?$/i.test(req.path);
     let filter;
-    try { filter = filters(req.query, now()); }
+    try {
+      filter = filters(conversion ? { desde:req.query.desde, ate:req.query.ate, produto:req.query.produto } : req.query, now());
+      if (conversion && filter.end - filter.start > 14 * 86400000) throw new Error("Escolha até 14 dias para analisar a conversão.");
+    }
     catch (error) { return res.status(400).json({ ok: false, error: error.message }); }
     try {
       const customers = readCustomers(), rows = [], categories = new Map();
       let unreadable = 0;
       const owners = await directories(ordersDir);
       await mapLimit(owners, 4, async owner => {
+        if (conversion && isTestAccount(owner.name, customers[owner.name])) return;
         const customerDir = path.join(ordersDir, owner.name);
         const firstMonth = [filter.from.slice(0, 7), new Date(filter.start).toISOString().slice(0, 7)].sort()[0];
         const lastMonth = [filter.to.slice(0, 7), new Date(filter.end - 1).toISOString().slice(0, 7)].sort().at(-1);
@@ -123,6 +129,7 @@ function createAdminOrdersRouter({ auth, isAdmin, ordersDir, readCustomers, reso
             let order;
             try { order = JSON.parse(await fs.readFile(path.join(base, "pedido.json"), "utf8")); if (!order || typeof order !== "object" || Array.isArray(order)) throw new Error(); }
             catch { unreadable++; return; }
+            if (conversion && (!playerClip.isClip(order) || order.regra_pagamento_versao !== "image_preview_v1")) return;
             let time = Date.parse(order.criado_em || order.data_criacao || order.created_at || "");
             if (!Number.isFinite(time)) time = (await fs.stat(base)).mtimeMs;
             if (time < filter.start || time >= filter.end) return;
@@ -141,7 +148,7 @@ function createAdminOrdersRouter({ auth, isAdmin, ordersDir, readCustomers, reso
             const videoRequested = videoOnly || order.video_generation?.requested === true || videoReady;
             const status = statusOf(rawStatus, imageReady, videoRequested, videoReady, videoOnly), billing = payment(order);
             if ((filter.status && filter.status !== status.tipo) || (filter.billing && filter.billing !== billing.tipo)) return;
-            if (imageReady || videoReady) {
+            if (!conversion && (imageReady || videoReady)) {
               orderLocations.set(entry.name, base);
               if (orderLocations.size > 2000) orderLocations.delete(orderLocations.keys().next().value);
             }
@@ -153,6 +160,12 @@ function createAdminOrdersRouter({ auth, isAdmin, ordersDir, readCustomers, reso
           });
         }
       });
+      if (conversion) {
+        const timestamp = now();
+        const report = await videoConversion(rows, filter, analyticsDir, timestamp.getTime());
+        return res.json({ ok:true, atualizado_em:timestamp.toISOString(), periodo:{ desde:filter.from, ate:filter.to },
+          registros_ilegíveis:unreadable, conversao:report });
+      }
       rows.sort((a, b) => b.criado_em.localeCompare(a.criado_em) || b.id.localeCompare(a.id));
       const summary = { pedidos: rows.length, clientes: new Set(rows.map(row => row.cliente.id)).size, gratis: 0, pagos: 0, planos: 0, pendentes: 0, erros: 0, prontos: 0 };
       for (const row of rows) {

@@ -12671,7 +12671,8 @@ app.get("/admin/campaign-analytics", auth, async (req,res) => {
 });
 
 app.use("/admin/pedidos", createAdminOrdersRouter({
-  auth, isAdmin: isBotAdmin, ordersDir: PEDIDOS_DIR, readCustomers: readClientes,
+  auth, isAdmin: isBotAdmin, ordersDir: PEDIDOS_DIR, analyticsDir: ANALYTICS_DIR, readCustomers: readClientes,
+  isTestAccount: (id, account) => id === BOT_ADMIN_WHATSAPP || CLIENTES_TESTE.includes(account?.nome_time),
   resolveOrderBase: getPedidoBaseGlobal, productName: nomeCategoriaPedido
 }));
 

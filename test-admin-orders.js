@@ -104,6 +104,45 @@ test("admin order list and images are private, read-only and reflect real paymen
     assert.equal(stale.video_pronto,false);assert.equal(stale.video_url,null);assert.equal(stale.status,"gerando");
     assert.equal((await (await call(query+"&video=pronto&pagamento=pendente")).json()).total,4);
   });
+  await t.test("conversion is private, grouped by order and reconciled against Pix on disk", async () => {
+    const pathReport = "/admin/pedidos/conversao?desde=2026-11-26&ate=2026-11-26";
+    for (const user of [null,"alice"]) assert.equal((await call(pathReport,user)).status,user ? 403 : 401);
+    assert.equal((await call(pathReport.replace("ate=2026-11-26","ate=2026-12-24"))).status,400);
+    const clip = { entrega:"arena_10_v1", categoria:"escudo3d", regra_pagamento_versao:"image_preview_v1",
+      pagamento_pendente:true, valor_pendente:5.9, clip_revision:"original" };
+    for (const [id,user,fields] of [
+      ["one","alice",{}],["two","alice",{ pagamento_pendente:false, pagamento_metodo:"pix", valor_final:5.9, mp_payment_status:"approved" }],
+      ["three","bob",{ categoria:"proximo_jogo" }], ["admin-test","owner-admin",{}]
+    ]) {
+      const base = order(id,user,{...clip,...fields});
+      fs.writeFileSync(path.join(base,"resultado_video.mp4"),"clip");
+    }
+    order("not-ready","bob",clip,"erro");
+    let i = 0;
+    const event = (pedido_ref,alvo,step="video_previa") => ({ evento:"campanha_"+step,
+      sessao:"a".repeat(32),data:"2026-11-26T12:00:45Z",
+      payload:{ pedido_ref,alvo,evento_id:String(++i).padStart(32,"0") } });
+    const first = event("one","play");
+    json(path.join(dir,"analytics","2026-11-26.json"),[
+      first,first,event("one","cartao"),event("one","play"),event("one","fim"),event("one","repetiu"),
+      event("one","pix_video"),event("one","pix_erro"),event("one","pergunta"),event("one","motivo_preco"),
+      event("one","motivo_teste"),event("one","","pix_confirmado"),event("two","cartao"),event("two","pix_cartao"),
+      event("two","","pix_aberto"),event("two","","pix_copiado"),event("admin-test","play"),event("three","motivo_unknown")
+    ]);
+    const response = await call(pathReport);
+    assert.match(response.headers.get("cache-control"),/no-store/);
+    const data = await response.json(), c = data.conversao;
+    assert.equal(c.prontos,3); assert.equal(c.pedidos,4); assert.equal(c.erros,1);
+    assert.equal(c.clientes,2); assert.equal(c.compradores,1); assert.equal(c.pagos,1);
+    assert.equal(c.faturamento,5.9); assert.equal(c.taxa_video,33.33); assert.equal(c.taxa_cliente,50);
+    assert.equal(c.acompanhados,2); assert.equal(c.mediana_espera_s,45);
+    assert.equal(c.etapas.pix_tentado,2); assert.equal(c.etapas.sem_pix,1);
+    for (const k of ["play","fim","repetiu","pix_erro","pix_aberto","pix_copiado","pix_pago"]) assert.equal(c.etapas[k],1,k);
+    assert.equal(c.respostas,1); assert.equal(c.motivos[0].percentual,100);
+    assert.doesNotMatch(JSON.stringify(data),/alice|bob|pedido_ref|cliente_id|admin-test/);
+    const filtered = await (await call(pathReport+"&produto=proximo_jogo")).json();
+    assert.equal(filtered.conversao.prontos,1); assert.equal(filtered.conversao.acompanhados,0);
+  });
   customers["owner-admin"].ativo=false;json(path.join(dir,"clientes.json"),customers);assert.equal((await call(query)).status,403);assert.equal((await call("/admin/pedidos/free-order/imagem")).status,403);
   assert.equal((await call("/admin/pedidos/clip-1/video")).status,403);
   assert.deepEqual(fs.readFileSync(path.join(free,"pedido.json")),before);
