@@ -34,9 +34,9 @@ test("admin order list and images are private, read-only and reflect real paymen
   const server=app.listen(0,"127.0.0.1");await new Promise(resolve=>server.once("listening",resolve));
   t.after(()=>{server.closeAllConnections();server.close();fs.rmSync(dir,{recursive:true,force:true});});
   const root=`http://127.0.0.1:${server.address().port}`;
-  const call=(route,user="owner-admin",options={})=>fetch(root+route,{headers:user?{Authorization:"Bearer "+jwt.sign({whatsapp:user},process.env.JWT_SECRET,{expiresIn:"2m"})}:{},...options});
+  const call=(route,user="owner-admin",options={})=>fetch(root+route,{...options,headers:{...options.headers,...(user?{Authorization:"Bearer "+jwt.sign({whatsapp:user},process.env.JWT_SECRET,{expiresIn:"2m"})}:{})}});
   const query="/admin/pedidos?desde=2026-11-26&ate=2026-11-26";
-  for(const route of [query,"/admin/pedidos/free-order/imagem?mini=1"]){
+  for(const route of [query,"/admin/pedidos/free-order/imagem?mini=1","/admin/pedidos/clip-0/video"]){
     assert.equal((await call(route,null)).status,401);
     assert.equal((await call(route,"alice")).status,403);
     assert.equal((await call(route,"bob")).status,403);
@@ -58,7 +58,54 @@ test("admin order list and images are private, read-only and reflect real paymen
   const full=await call("/admin/pedidos/free-order/imagem");assert.equal(full.status,200);assert.deepEqual(Buffer.from(await full.arrayBuffer()),image);assert.match(full.headers.get("cache-control"),/no-store/);
   const mini=await call("/admin/pedidos/free-order/imagem?mini=1");assert.equal(mini.status,200);assert.match(mini.headers.get("content-type"),/image\/jpeg/);assert.equal((await sharp(Buffer.from(await mini.arrayBuffer())).metadata()).format,"jpeg");
   assert.equal((await call("/admin/pedidos/missing/imagem")).status,404);assert.equal((await call("/admin/pedidos/%2E%2E%5Cescape/imagem")).status,400);
+  await t.test("admin sees current full videos without releasing pending orders or recording a download",async()=>{
+    const movie=Buffer.from("00000018667479706d7034320000000069736f6d6d703432","hex");
+    const categories=["jogador_escudo","escudo3d","proximo_jogo","mascote_uniforme","jogador_escudo"];
+    for(const [i,categoria] of categories.entries()){
+      const entrega=i===0?"player_crest_clip_v2":i===4?"player_crest_clip_v1":"arena_10_v1";
+      const base=order("clip-"+i,"alice",{categoria,entrega,clip_revision:"original",pagamento_pendente:true});
+      fs.writeFileSync(path.join(base,"resultado_final.png"),image);
+      fs.writeFileSync(path.join(base,"resultado_video.mp4"),movie);
+      fs.writeFileSync(path.join(base,"previa_video.mp4"),"watermarked");
+    }
+    const folder=path.join(dir,"pedidos","alice","2026-11","clip-0");
+    const meta=path.join(folder,"pedido.json"),original=fs.readFileSync(meta);
+    const route="/admin/pedidos/clip-0/video";
+    for(const user of [null,"alice","bob"])assert.equal((await call(route,user)).status,user?403:401);
+    const result=await call(route);
+    assert.equal(result.status,200);
+    assert.match(result.headers.get("cache-control"),/private.*no-store/);
+    assert.equal(result.headers.get("content-type"),"video/mp4");
+    assert.equal(result.headers.get("content-disposition"),"inline");
+    assert.deepEqual(Buffer.from(await result.arrayBuffer()),movie);
+    const part=await call(route,"owner-admin",{headers:{Range:"bytes=4-7"}});
+    assert.equal(part.status,206);assert.equal(await part.text(),"ftyp");
+    const ticket=await call("/pedidos/clip-0/download-ticket","alice",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({formato:"video"})});
+    assert.equal(ticket.status,403);
+    assert.deepEqual(fs.readFileSync(meta),original);
+    const commercial=order("premium","bob",{video_generation:{requested:true},pagamento_metodo:"pix",pagamento_confirmado_em:"2026-11-26T12:01:00Z"});
+    fs.writeFileSync(path.join(commercial,"resultado_final.png"),image);
+    fs.writeFileSync(path.join(commercial,"resultado_video.mp4"),movie);
+    const empty=order("empty","alice",{video_generation:{requested:true}});
+    fs.writeFileSync(path.join(empty,"resultado_video.mp4"),"");
+    const filtered=await (await call(query+"&video=pronto")).json();
+    assert.equal(filtered.total,6);assert.equal(filtered.resumo.pendentes,5);assert.equal(filtered.resumo.pagos,1);
+    for(const row of filtered.pedidos){
+      assert.equal(row.entrega,row.id==="premium"?"Imagem + vídeo":"Vídeo");
+      assert.equal(row.video_pronto,true);assert.equal(row.video_url,"/admin/pedidos/"+row.id+"/video");
+      assert.equal((await call(row.video_url)).status,200);
+    }
+    assert.equal((await call(query+"&video=invalid")).status,400);
+    for(const id of ["empty","missing","free-order"])assert.equal((await call("/admin/pedidos/"+id+"/video")).status,404);
+    assert.equal((await call("/admin/pedidos/%2E%2E%5Cescape/video")).status,400);
+    json(meta,{...JSON.parse(original),ajuste_solicitado_em:"2026-11-26T12:30:00Z"});
+    assert.equal((await call(route)).status,404);
+    const stale=(await (await call(query+"&busca=clip-0")).json()).pedidos[0];
+    assert.equal(stale.video_pronto,false);assert.equal(stale.video_url,null);assert.equal(stale.status,"gerando");
+    assert.equal((await (await call(query+"&video=pronto&pagamento=pendente")).json()).total,4);
+  });
   customers["owner-admin"].ativo=false;json(path.join(dir,"clientes.json"),customers);assert.equal((await call(query)).status,403);assert.equal((await call("/admin/pedidos/free-order/imagem")).status,403);
+  assert.equal((await call("/admin/pedidos/clip-1/video")).status,403);
   assert.deepEqual(fs.readFileSync(path.join(free,"pedido.json")),before);
 });
 test("free and paid labels require explicit evidence",()=>{

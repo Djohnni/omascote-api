@@ -4,6 +4,7 @@ const express = require("express");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const sharp = require("sharp");
+const playerClip = require("../orders/player-crest/clip");
 
 const clean = (value, limit = 180) => String(value ?? "").trim().slice(0, limit);
 const fold = value => clean(value, 500).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
@@ -35,18 +36,18 @@ function payment(order) {
   return { tipo: "nao_informado", rotulo: "Pagamento não informado", valor: null };
 }
 
-function statusOf(raw, imageReady, videoRequested, videoReady) {
+function statusOf(raw, imageReady, videoRequested, videoReady, videoOnly = false) {
   const value = fold(raw).replace(/\s+/g, "_");
   if (/erro|error|falha|failed/.test(value)) return { tipo: "erro", rotulo: "Erro" };
   if (/cancel|expir/.test(value)) return { tipo: "cancelado", rotulo: "Cancelado / expirado" };
   if (/pagamento|aguardando_pix/.test(value)) return { tipo: "aguardando_pagamento", rotulo: "Aguardando pagamento" };
   if (value === "pronto" || value === "concluido") {
-    if (!imageReady) return { tipo: "sem_imagem", rotulo: "Resultado indisponível" };
+    if (!imageReady && !(videoOnly && videoReady)) return { tipo: "sem_imagem", rotulo: "Resultado indisponível" };
     if (videoRequested && !videoReady) return { tipo: "gerando", rotulo: "Imagem pronta · vídeo pendente" };
     return { tipo: "pronto", rotulo: "Pronto" };
   }
   if (/producao|gerando|process|analise|ajuste/.test(value)) return { tipo: "gerando", rotulo: "Em produção" };
-  if (imageReady && (!videoRequested || videoReady)) return { tipo: "pronto", rotulo: "Pronto" };
+  if (videoOnly ? videoReady : imageReady && (!videoRequested || videoReady)) return { tipo: "pronto", rotulo: "Pronto" };
   return { tipo: "fila", rotulo: "Na fila" };
 }
 
@@ -55,8 +56,13 @@ async function directories(base) {
   catch (error) { if (error.code === "ENOENT") return []; throw error; }
 }
 async function exists(file) {
-  try { return (await fs.stat(file)).isFile(); }
+  try { const stat = await fs.lstat(file); return stat.isFile() && stat.size > 0; }
   catch (error) { if (error.code === "ENOENT") return false; throw error; }
+}
+async function hasVideo(base, order) {
+  // An adjustment can leave the previous MP4 on disk until the PC returns the new version.
+  if (playerClip.isClip(order) && !playerClip.delivered(order)) return false;
+  return exists(path.join(base, "resultado_video.mp4"));
 }
 async function mapLimit(items, limit, fn) {
   let index = 0;
@@ -66,7 +72,7 @@ async function mapLimit(items, limit, fn) {
 }
 
 function filters(query, now) {
-  for (const key of ["ate", "desde", "status", "pagamento", "busca", "produto", "pagina", "limite"]) {
+  for (const key of ["ate", "desde", "status", "pagamento", "busca", "produto", "video", "pagina", "limite"]) {
     if (query[key] !== undefined && typeof query[key] !== "string") throw new Error("Filtro inválido.");
   }
   const to = clean(query.ate || day(now), 32);
@@ -78,15 +84,15 @@ function filters(query, now) {
   const statuses = ["", "fila", "gerando", "pronto", "erro", "cancelado", "aguardando_pagamento", "sem_imagem"];
   const payments = ["", "gratis", "pago", "plano", "pendente", "devolvido", "nao_informado"];
   const status = clean(query.status), billing = clean(query.pagamento);
-  if (!statuses.includes(status) || !payments.includes(billing)) throw new Error("Filtro inválido.");
+  if (!statuses.includes(status) || !payments.includes(billing) || !["", "pronto"].includes(query.video ?? "")) throw new Error("Filtro inválido.");
   const page = Number(query.pagina || 1), limit = Number(query.limite || 25);
   if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw new Error("Página inválida.");
-  return { from, to, start, end, status, billing, search: fold(query.busca), category: clean(query.produto, 80), page, limit };
+  return { from, to, start, end, status, billing, videoReady: query.video === "pronto", search: fold(query.busca), category: clean(query.produto, 80), page, limit };
 }
 
 function createAdminOrdersRouter({ auth, isAdmin, ordersDir, readCustomers, resolveOrderBase, productName, now = () => new Date() }) {
   const router = express.Router();
-  const imageLocations = new Map();
+  const orderLocations = new Map();
   router.use((req, res, next) => {
     res.set({ "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" });
     next();
@@ -129,17 +135,20 @@ function createAdminOrdersRouter({ auth, isAdmin, ordersDir, readCustomers, reso
             let rawStatus = clean(order.status || "novo");
             try { rawStatus = clean(await fs.readFile(path.join(base, "status.txt"), "utf8")) || rawStatus; }
             catch (error) { if (error.code !== "ENOENT") throw error; }
-            const [imageReady, videoReady] = await Promise.all([exists(path.join(base, "resultado_final.png")), exists(path.join(base, "resultado_video.mp4"))]);
-            const videoRequested = order.video_generation?.requested === true;
-            const status = statusOf(rawStatus, imageReady, videoRequested, videoReady), billing = payment(order);
+            const [imageReady, videoReady] = await Promise.all([exists(path.join(base, "resultado_final.png")), hasVideo(base, order)]);
+            if (filter.videoReady && !videoReady) return;
+            const videoOnly = playerClip.isClip(order);
+            const videoRequested = videoOnly || order.video_generation?.requested === true || videoReady;
+            const status = statusOf(rawStatus, imageReady, videoRequested, videoReady, videoOnly), billing = payment(order);
             if ((filter.status && filter.status !== status.tipo) || (filter.billing && filter.billing !== billing.tipo)) return;
-            if (imageReady) {
-              imageLocations.set(entry.name, base);
-              if (imageLocations.size > 2000) imageLocations.delete(imageLocations.keys().next().value);
+            if (imageReady || videoReady) {
+              orderLocations.set(entry.name, base);
+              if (orderLocations.size > 2000) orderLocations.delete(orderLocations.keys().next().value);
             }
             rows.push({ id: entry.name, criado_em: new Date(time).toISOString(), cliente: identity, categoria: category, produto: product,
               status: status.tipo, status_rotulo: status.rotulo, status_original: rawStatus, pagamento: billing,
-              imagem_pronta: imageReady, video_pronto: videoReady, entrega: videoRequested ? "Imagem + vídeo" : "Imagem",
+              imagem_pronta: imageReady, video_pronto: videoReady, entrega: videoOnly ? "Vídeo" : videoRequested ? "Imagem + vídeo" : "Imagem",
+              video_url: videoReady ? "/admin/pedidos/" + encodeURIComponent(entry.name) + "/video" : null,
               imagem_url: imageReady ? "/admin/pedidos/" + encodeURIComponent(entry.name) + "/imagem" : null });
           });
         }
@@ -165,24 +174,31 @@ function createAdminOrdersRouter({ auth, isAdmin, ordersDir, readCustomers, reso
     }
   });
 
-  router.get("/:id/imagem", async (req, res) => {
+  async function media(req, res, video) {
     if (!validId(req.params.id)) return res.status(400).json({ ok: false, error: "Pedido inválido." });
     try {
-      const base = imageLocations.get(req.params.id) || resolveOrderBase(req.params.id);
-      if (!base) return res.status(404).json({ ok: false, error: "Imagem ainda não disponível." });
+      const base = orderLocations.get(req.params.id) || resolveOrderBase(req.params.id);
+      if (!base) return res.sendStatus(404);
       const root = await fs.realpath(ordersDir), realBase = await fs.realpath(base);
       if (!realBase.startsWith(root + path.sep)) return res.sendStatus(404);
-      const file = await fs.realpath(path.join(realBase, "resultado_final.png"));
+      if (video) {
+        const order = JSON.parse(await fs.readFile(path.join(realBase, "pedido.json"), "utf8"));
+        if (!order || !(await hasVideo(realBase, order))) return res.sendStatus(404);
+      }
+      const file = await fs.realpath(path.join(realBase, video ? "resultado_video.mp4" : "resultado_final.png"));
       if (!file.startsWith(realBase + path.sep)) return res.sendStatus(404);
+      if (video) return res.type("video/mp4").set("Content-Disposition", "inline").sendFile(file);
       if (req.query.mini === "1") {
         const data = await sharp(file).rotate().resize({ width: 240, height: 320, fit: "inside", withoutEnlargement: true }).jpeg({ quality: 75 }).toBuffer();
         return res.type("jpeg").send(data);
       }
       return res.sendFile(file);
     } catch (error) {
-      return res.status(error.code === "ENOENT" ? 404 : 500).json({ ok: false, error: "Não foi possível abrir a imagem." });
+      return res.status(error.code === "ENOENT" ? 404 : 500).json({ ok: false, error: video ? "Não foi possível abrir o vídeo." : "Não foi possível abrir a imagem." });
     }
-  });
+  }
+  router.get("/:id/imagem", (req, res) => media(req, res, false));
+  router.get("/:id/video", (req, res) => media(req, res, true));
   return router;
 }
 
